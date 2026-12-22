@@ -14,7 +14,10 @@ async function main(): Promise<void> {
   configureApp(app);
   if (env.NODE_ENV !== 'production') setupSwagger(app);
   app.enableShutdownHooks();
-  await app.listen(env.API_PORT, 'localhost');
+ await app.listen(
+  Number(process.env.PORT || env.API_PORT),
+  '0.0.0.0',
+);
   new Logger('API').log(`Ready on ${env.API_URL}  Docs: ${env.API_URL}/api/docs`);
 }
 main().catch(explainStartupError);
