@@ -43,8 +43,8 @@ export class UploadsController {
     if (!file) throw AppError.badRequest('Choose a file to upload');
     try {
       const name = originalName(file);
-      await this.inspector.inspect(file.path, name, { formats: FILE_FORMATS, maxMb: 10 });
-      return { exampleStorageKey: await this.storage.store(ctx.organizationId, file.path), exampleFilename: name };
+      const info = await this.inspector.inspect(file.path, name, { formats: FILE_FORMATS, maxMb: 10 });
+      return { exampleStorageKey: await this.storage.store(ctx.organizationId, file.path, { kind: 'example' }, { sha256: info.sha256, contentType: info.mimeType }), exampleFilename: name };
     } finally { await fs.rm(file.path, { force: true }); }
   }
   @Get('examples/request-items/:id')

@@ -25,6 +25,8 @@
     "db:seed": "pnpm build && node dist/scripts/seed.js",
     "db:reset": "pnpm build && node dist/scripts/db-reset.js && node migrate.mjs up && node dist/scripts/seed.js",
     "jobs:simulate": "node dist/scripts/simulate.js",
+    "storage:migrate": "pnpm build && node dist/scripts/storage-migrate.js",
+    "storage:smoke": "pnpm build && node dist/scripts/r2-smoke.js",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "pnpm build:shared && tsc -p tsconfig.json --noEmit",
     "test": "pnpm build:shared && node --experimental-vm-modules ./node_modules/jest/bin/jest.js --selectProjects unit",
@@ -32,6 +34,7 @@
     "format": "prettier --write \"{src,test,packages,scripts}/**/*.{ts,mjs,js,json}\" \"*.{mjs,js,json}\""
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1194.0",
     "@docchase/shared": "workspace:*",
     "@docchase/types": "workspace:*",
     "@docchase/validation": "workspace:*",

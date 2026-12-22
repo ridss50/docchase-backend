@@ -8,6 +8,7 @@ import { configureApp } from '../src/bootstrap';
 import { DatabaseService } from '../src/database/database.service';
 import { DeliveryService } from '../src/mail/delivery.service';
 import { MailerService, type MailContent } from '../src/mail/mailer.service';
+import { FileStorage } from '../src/storage/storage.service';
 
 export const PASSWORD = 'Local-test-2026';
 let counter = 0;
@@ -44,11 +45,14 @@ export class Harness {
   get server() { return this.app.getHttpServer(); }
   get db(): DatabaseService { return this.app.get(DatabaseService); }
 
-  static async start(): Promise<Harness> {
+  /** `storage` replaces the configured file storage, for example with R2 storage backed by an in-memory S3 fake. */
+  static async start(options: { storage?: FileStorage } = {}): Promise<Harness> {
     const h = new Harness();
-    const module = await Test.createTestingModule({ imports: [AppModule] }).overrideProvider(MailerService).useValue({
+    let builder = Test.createTestingModule({ imports: [AppModule] }).overrideProvider(MailerService).useValue({
       send: async (to: Sent['to'], content: MailContent) => { if (h.failMail) throw new Error('SMTP down'); h.sent.push({ to, content }); }, onModuleDestroy: () => undefined,
-    }).compile();
+    });
+    if (options.storage) builder = builder.overrideProvider(FileStorage).useValue(options.storage);
+    const module = await builder.compile();
     h.app = module.createNestApplication<NestExpressApplication>({ bodyParser: false, logger: ['error'] });
     configureApp(h.app);
     await h.app.init();

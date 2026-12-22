@@ -49,10 +49,11 @@ export class OrganizationsService {
     if (data) {
       const png = await sharp(data, { limitInputPixels: 50_000_000 }).resize({ width: 480, height: 160, fit: 'inside', withoutEnlargement: true }).png().toBuffer()
         .catch(() => { throw AppError.invalid('Upload a PNG or JPG image', 'UNSUPPORTED_FORMAT'); });
-      key = await this.storage.storeBuffer(ctx.organizationId, png);
+      key = await this.storage.storeBuffer(ctx.organizationId, png, { kind: 'branding' }, { contentType: 'image/png' });
     }
-    await this.repo.setLogo(ctx.organizationId, key);
-    if (previous) await this.storage.remove(previous);
+    try { await this.repo.setLogo(ctx.organizationId, key); } catch (e) { if (key) await this.storage.discard(key); throw e; }
+    // The old logo goes only after the new one is stored and saved.
+    if (previous) await this.storage.discard(previous);
   }
   async sendLogo(organizationId: string, res: Response): Promise<void> {
     const key = (await this.repo.logoKey(organizationId))?.key;

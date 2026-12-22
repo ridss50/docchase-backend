@@ -32,6 +32,7 @@ The portal works the same way with `POST /portal/exchange` and `GET /portal/requ
 | 413, 415 | File too large, or not an accepted format |
 | 422 | Breaks a business rule |
 | 429 | Too many attempts (sign-in and portal links) |
+| 503 | `STORAGE_UNAVAILABLE`: document storage could not be reached after retries. Safe to retry later |
 
 ## Resources
 

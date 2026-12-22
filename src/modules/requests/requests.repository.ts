@@ -80,7 +80,7 @@ export class RequestsRepository {
   }
   /** Writes the request's own copy of the checklist. Existing items keep their id, status and documents. */
   async syncChecklist(organizationId: string, requestId: string, r: RequestCoreInput): Promise<void> {
-    checkExampleKeys(organizationId, r.sections);
+    await checkExampleKeys(this.db, organizationId, r.sections);
     const existing = new Map((await this.db.many<{ id: string; name: string; documents: number }>('SELECT i.id, i.name, (SELECT count(*) FROM documents d WHERE d.request_item_id = i.id) AS documents FROM request_items i WHERE i.request_id = $1', [requestId])).map((i) => [i.id, i]));
     const oldSections = (await this.db.many<{ id: string }>('SELECT id FROM request_sections WHERE request_id = $1', [requestId])).map((s) => s.id);
     let position = 0;

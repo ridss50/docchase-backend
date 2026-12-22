@@ -61,6 +61,8 @@ Development only. Every account uses the password `Demo-2026-local`.
 | `pnpm db:seed` | Loads demo data into an empty database |
 | `pnpm db:reset` | **Deletes everything** in `DATABASE_URL`, migrates and seeds. Refuses any database not named `docchase_dev`, `docchase_test` or `docchase_e2e` |
 | `pnpm jobs:simulate 2027-01-01` | Runs the scheduled jobs of all organizations as if it were that date |
+| `pnpm storage:smoke` | Optional check of the real Cloudflare R2 bucket with harmless test objects |
+| `pnpm storage:migrate` | Dry run of moving existing local documents to R2; add `--execute` to do it. See [docs/storage.md](docs/storage.md) |
 | `pnpm lint`, `typecheck`, `format` | Static checks and formatting |
 | `pnpm test` | Unit tests |
 | `pnpm test:integration` | API and database tests. Recreates `docchase_test` |
@@ -75,7 +77,7 @@ With `ENABLE_DEV_TOOLS=true`, the Reminders and Recurring Requests pages show **
 
 ## Configuration
 
-All settings are in `.env`, and `.env.example` explains each one. If you change `API_PORT`, also change `NEXT_PUBLIC_API_URL` in the frontend. The API and worker refuse to start when `SMTP_HOST` is not a loopback address, so mail can only reach Mailpit.
+All settings are in `.env`, and `.env.example` explains each one. If you change `API_PORT`, also change `NEXT_PUBLIC_API_URL` in the frontend. Documents are stored locally in development (`STORAGE_PROVIDER=local`) and in a private Cloudflare R2 bucket in production (`STORAGE_PROVIDER=r2` with the `R2_*` variables); see [Document storage](docs/storage.md). The API and worker refuse to start when `SMTP_HOST` is not a loopback address, so mail can only reach Mailpit.
 
 ## Problems
 
@@ -89,6 +91,6 @@ All settings are in `.env`, and `.env.example` explains each one. If you change 
 
 ## Documentation
 
-[Architecture](docs/architecture.md), [Database](docs/database.md), [Workflows and formulas](docs/workflows.md), [API](docs/api.md), [Progress and limitations](docs/PROGRESS.md)
+[Architecture](docs/architecture.md), [Database](docs/database.md), [Workflows and formulas](docs/workflows.md), [API](docs/api.md), [Document storage](docs/storage.md), [Progress and limitations](docs/PROGRESS.md)
 
 This is a local application with synthetic data. It has had no independent security review and makes no claim of compliance certification or production readiness.
