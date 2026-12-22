@@ -63,6 +63,7 @@ Development only. Every account uses the password `Demo-2026-local`.
 | `pnpm jobs:simulate 2027-01-01` | Runs the scheduled jobs of all organizations as if it were that date |
 | `pnpm storage:smoke` | Optional check of the real Cloudflare R2 bucket with harmless test objects |
 | `pnpm storage:migrate` | Dry run of moving existing local documents to R2; add `--execute` to do it. See [docs/storage.md](docs/storage.md) |
+| `pnpm storage:restructure` | Dry run of moving documents stored in an earlier layout to the accounting-period folders; add `--execute`. See [docs/storage.md](docs/storage.md) |
 | `pnpm lint`, `typecheck`, `format` | Static checks and formatting |
 | `pnpm test` | Unit tests |
 | `pnpm test:integration` | API and database tests. Recreates `docchase_test` |

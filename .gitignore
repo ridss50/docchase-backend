@@ -9,3 +9,4 @@ storage/*/*
 !storage/*/.gitkeep
 storage-test/
 storage-e2e/
+storage-reports/

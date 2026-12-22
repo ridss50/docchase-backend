@@ -17,7 +17,10 @@ import { hashPassword } from '../modules/auth/auth.service';
 import { OrganizationsRepository } from '../modules/organizations/organizations.repository';
 import { RemindersService } from '../modules/reminders/reminders.service';
 import { MIME } from '../storage/file-inspector';
+import { categorySlugFor } from '../storage/document-layout';
+import { documentDirectory, documentVersionKey } from '../storage/storage-keys';
 import { FileStorage } from '../storage/storage.service';
+import type { SqlValue } from '../database/database.service';
 
 /** Development-only credentials for synthetic data. */
 const DEMO_PASSWORD = 'Demo-2026-local';
@@ -65,6 +68,13 @@ async function main(): Promise<void> {
   const name = new URL(config.env.DATABASE_URL).pathname.slice(1);
   if (config.isProduction || !/^docchase_(dev|test|e2e)$/.test(name)) throw new Error(`Refusing to seed "${name}". Demo data only goes into docchase_dev, docchase_test or docchase_e2e.`);
   const db = app.get(DatabaseService); const tx = app.get(TransactionService); const storage = app.get(FileStorage); const orgs = app.get(OrganizationsRepository); const reminders = app.get(RemindersService);
+  /** Stores a seeded version where a real upload would go: the accounting-period layout. */
+  const storeVersion = async (org: string, clientId: string, documentId: string, periodStart: string, categoryId: string | null, version: number, ext: keyof typeof MIME, data: Buffer): Promise<string> => {
+    const categorySlug = await categorySlugFor((sql, p) => db.many(sql, p as SqlValue[]), org, categoryId);
+    const key = documentVersionKey(documentDirectory({ organizationId: org, clientId, documentId, categorySlug, period: { year: Number(periodStart.slice(0, 4)), month: Number(periodStart.slice(5, 7)) } }), version, ext);
+    await storage.putBuffer(key, data, { sha256: createHash('sha256').update(data).digest('hex'), contentType: MIME[ext] });
+    return key;
+  };
   if (await db.one('SELECT 1 AS x FROM users WHERE email = $1', [`owner@${FIRMS[0].domain}`])) throw new Error('Demo data already exists. Run "pnpm db:reset" to empty the database and seed it again.');
   const passwordHash = await hashPassword(DEMO_PASSWORD);
   const now = new Date();
@@ -171,7 +181,7 @@ async function main(): Promise<void> {
             const versionAt = v === 1 ? uploadedAt : new Date(uploadedAt.getTime() + 20 * 3_600_000);
             const warning = `The uploaded document appears to belong to ${shown}. ${period} was requested.`;
             const ver = await db.get<{ id: string }>('INSERT INTO document_versions (organization_id, document_id, version_number, original_filename, storage_key, extension, mime_type, size_bytes, sha256, uploaded_by_contact_id, validation_status, extracted, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id',
-              [org, d.id, v, `${item.name.replace(/[^A-Za-z]+/g, '-').toLowerCase()}-${periodStart.slice(0, 7)}.${ext}`, await storage.storeBuffer(org, data, { kind: 'document', clientId: client.id }, { sha256: createHash('sha256').update(data).digest('hex'), contentType: MIME[ext] }), ext, MIME[ext], data.length, createHash('sha256').update(data).digest('hex'), client.contactId, wrong ? 'warning' : 'passed', { textPreview: `${item.name} ${client.name} ${shown}`, detectedPeriods: [shown], method: 'text' }, versionAt]);
+              [org, d.id, v, `${item.name.replace(/[^A-Za-z]+/g, '-').toLowerCase()}-${periodStart.slice(0, 7)}.${ext}`, await storeVersion(org, client.id, d.id, periodStart, item.categoryId, v, ext, data), ext, MIME[ext], data.length, createHash('sha256').update(data).digest('hex'), client.contactId, wrong ? 'warning' : 'passed', { textPreview: `${item.name} ${client.name} ${shown}`, detectedPeriods: [shown], method: 'text' }, versionAt]);
             await db.exec(`INSERT INTO document_validations (organization_id, document_id, version_id, check_key, kind, status, message) VALUES ($1, $2, $3, 'file', 'deterministic', 'passed', $4), ($1, $2, $3, 'period', 'heuristic', $5, $6)`, [org, d.id, ver.id, `Valid ${ext.toUpperCase()} file`, wrong ? 'warning' : 'passed', wrong ? warning : `The document mentions ${period}, as requested`]);
             const decision = v < versions || doc === 'rejected' ? 'rejected' : doc === 'approved' ? 'approved' : null;
             const reason: RejectionReason | null = decision === 'rejected' ? (wrong ? 'incorrect_month' : pick(['missing_pages', 'blurry', 'incomplete'] as const)) : null;

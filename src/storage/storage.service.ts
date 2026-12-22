@@ -48,6 +48,8 @@ export abstract class FileStorage implements OnModuleInit, OnModuleDestroy {
   abstract stat(key: string): Promise<StoredObjectInfo | null>;
   /** Deletes the object. Deleting a missing object is not an error. */
   abstract remove(key: string): Promise<void>;
+  /** Copies an object inside storage without passing its bytes through this server. The source stays. */
+  abstract copy(sourceKey: string, targetKey: string): Promise<void>;
 
   /** The largest object read() holds in memory unless told otherwise: the upload limit plus a margin. */
   protected get defaultMaxRead(): number { return (this.config.env.MAX_UPLOAD_MB + 1) * 1024 * 1024; }
@@ -144,4 +146,9 @@ export class LocalFileStorage extends FileStorage {
     return stat ? { size: stat.size, sha256: null, contentType: null } : null;
   }
   async remove(key: string): Promise<void> { await fs.rm(this.resolve(key), { force: true }); }
+  async copy(sourceKey: string, targetKey: string): Promise<void> {
+    const source = this.resolve(sourceKey); const target = this.resolve(targetKey);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.copyFile(source, target, constants.COPYFILE_EXCL).catch((e: unknown) => { if (missing(e)) throw new StoredFileMissingError(); throw e; });
+  }
 }

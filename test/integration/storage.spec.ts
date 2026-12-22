@@ -65,7 +65,7 @@ describe.each(['local', 'r2'] as const)('document storage (%s)', (provider) => {
     expect(JSON.stringify(detail)).not.toContain('organizations/');
     const [k1, k2] = [await keyOf(doc, 1), await keyOf(doc, 2)];
     expect(k1).not.toBe(k2);
-    for (const k of [k1, k2]) expect(k).toMatch(new RegExp(`^organizations/${org}/clients/${client.id}/documents/[0-9a-f-]{36}$`));
+    expect([k1, k2]).toEqual([1, 2].map((n) => `organizations/${org}/clients/${client.id}/2026/12/other-documents/${doc}/v${n}.pdf`));
     expect(await keysOf(org)).toEqual([k1, k2].sort());
 
     const preview = await bytes(b.get(`/documents/${doc}/file`)).expect(200);
@@ -86,7 +86,7 @@ describe.each(['local', 'r2'] as const)('document storage (%s)', (provider) => {
     const data = await pdf('From the portal');
     await portal.upload(`/portal/items/${r.itemId}/upload`, 'scan.pdf', data).expect(201);
     const doc = (await b.get(`/requests/${r.id}`)).body.sections[0].items[0].documents[0].id;
-    expect(await keyOf(doc)).toMatch(new RegExp(`^organizations/${org}/clients/${client.id}/documents/`));
+    expect(await keyOf(doc)).toBe(`organizations/${org}/clients/${client.id}/2026/12/other-documents/${doc}/v1.pdf`);
     expect((await bytes(b.get(`/documents/${doc}/file`)).expect(200)).body).toEqual(data);
   });
 
@@ -114,15 +114,26 @@ describe.each(['local', 'r2'] as const)('document storage (%s)', (provider) => {
     await check();
   });
 
-  it('removes the stored object again when saving fails after the upload', async () => {
+  it('rejects a duplicate before storing anything', async () => {
     const { b, org } = await h.owner(); const client = await h.client(b); const r = await request(b, client.id);
     const data = await pdf('Only once');
     await b.upload(`/documents/requests/${r.id}/items/${r.itemId}`, 'a.pdf', data).expect(201);
     const before = await keysOf(org);
-    const deletes = s3?.calls.filter((c) => c.command === 'DeleteObject').length ?? 0;
-    // The duplicate check runs inside the database transaction, after the file is already in storage.
+    const puts = s3?.calls.filter((c) => c.command === 'PutObject').length ?? 0;
     expect((await b.upload(`/documents/requests/${r.id}/items/${r.itemId}`, 'b.pdf', data).expect(409)).body.error.code).toBe('DUPLICATE_FILE');
     expect(await keysOf(org)).toEqual(before);
+    if (s3) expect(s3.calls.filter((c) => c.command === 'PutObject').length).toBe(puts);
+  });
+
+  it('removes the stored object again when the database refuses the record after the upload', async () => {
+    const { b, org } = await h.owner(); const client = await h.client(b); const other = await h.owner();
+    const foreign = (await other.b.get('/settings/categories').expect(200)).body[0].id as string;
+    const deletes = s3?.calls.filter((c) => c.command === 'DeleteObject').length ?? 0;
+    // The key is made (another organization's category is never used for it), the file is stored, then the insert fails.
+    const res = await b.upload('/documents', 'a.csv', csv('refused'), { clientId: client.id, categoryId: foreign });
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(await keysOf(org)).toEqual([]);
+    expect(await keysOf(other.org)).toEqual([]);
     if (s3) expect(s3.calls.filter((c) => c.command === 'DeleteObject').length).toBe(deletes + 1);
   });
 
@@ -177,6 +188,99 @@ describe.each(['local', 'r2'] as const)('document storage (%s)', (provider) => {
     expect(await storage.exists(first)).toBe(false);
     expect(await storage.exists(second)).toBe(true);
     expect((await b.get('/organizations/current/logo').expect(200)).headers['content-type']).toBe('image/png');
+  });
+
+  const category = async (b: Browser, name: string): Promise<string> => (await b.post('/settings/categories', { name }).expect(201)).body.id;
+  const itemRequest = async (b: Browser, clientId: string, sectionItems: object[], period = { periodStart: '2026-12-01', periodEnd: '2026-12-31' }) => {
+    const id = (await b.post('/requests', { clientId, title: 'Books', dueDate: isoIn(10), ...period, sections: [{ name: 'S', items: sectionItems }], send: true }).expect(201)).body.id;
+    return { id, items: (await b.get(`/requests/${id}`)).body.sections[0].items as { id: string }[] };
+  };
+
+  it('files documents by accounting period, category and version', async () => {
+    const { b, org } = await h.owner(); const client = await h.client(b);
+    const bank = await category(b, unique('Bank Statements'));
+    const r = await itemRequest(b, client.id, [{ name: 'Bank Statement', categoryId: bank }, { name: 'Card Statement', categoryId: bank }, { name: 'Quarterly GST', expectedPeriodStart: '2026-10-01', expectedPeriodEnd: '2026-12-31' }]);
+    const [statement, card, quarterly] = r.items as [{ id: string }, { id: string }, { id: string }];
+    const bankSlug = (await h.db.get<{ name: string }>('SELECT name FROM document_categories WHERE id = $1', [bank])).name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const base = `organizations/${org}/clients/${client.id}`;
+
+    // The December period decides the folder, whenever the upload happens.
+    const doc = (await b.upload(`/documents/requests/${r.id}/items/${statement.id}`, 'december.pdf', await pdf('December statement')).expect(201)).body.id;
+    expect(await keyOf(doc, 1)).toBe(`${base}/2026/12/${bankSlug}/${doc}/v1.pdf`);
+    // A replacement keeps the document directory and may change format.
+    await b.upload(`/documents/requests/${r.id}/items/${statement.id}`, 'december.csv', csv('replacement')).expect(201);
+    expect(await keyOf(doc, 2)).toBe(`${base}/2026/12/${bankSlug}/${doc}/v2.csv`);
+    // Renaming the category changes nothing for this document, which keeps its directory, but new documents use the new name.
+    await h.db.exec('UPDATE document_categories SET name = $2 WHERE id = $1', [bank, unique('Bank & Card Statements')]);
+    await b.upload(`/documents/requests/${r.id}/items/${statement.id}`, 'december-final.pdf', await pdf('Final')).expect(201);
+    expect(await keyOf(doc, 3)).toBe(`${base}/2026/12/${bankSlug}/${doc}/v3.pdf`);
+    const renamed = (await h.db.get<{ name: string }>('SELECT name FROM document_categories WHERE id = $1', [bank])).name.toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, '-');
+    const cardDoc = (await b.upload(`/documents/requests/${r.id}/items/${card.id}`, 'card.pdf', await pdf('Card')).expect(201)).body.id;
+    expect(await keyOf(cardDoc)).toBe(`${base}/2026/12/${renamed}/${cardDoc}/v1.pdf`);
+    // A quarter is filed under its first month; no category gives other-documents.
+    const gst = (await b.upload(`/documents/requests/${r.id}/items/${quarterly.id}`, 'gst.pdf', await pdf('GST Q4')).expect(201)).body.id;
+    expect(await keyOf(gst)).toBe(`${base}/2026/10/other-documents/${gst}/v1.pdf`);
+    // Every version stays downloadable, with its original filename.
+    const versions = (await b.get(`/documents/${doc}`)).body.versions as { id: string; versionNumber: number }[];
+    const v2 = versions.find((v) => v.versionNumber === 2)!.id;
+    const old = await bytes(b.get(`/documents/${doc}/file?version=${v2}&download=true`)).expect(200);
+    expect(old.body).toEqual(csv('replacement'));
+    expect(old.headers['content-disposition']).toMatch(/filename="december.csv"/);
+  });
+
+  it('uses custom category slugs and falls back to the upload month in the organization timezone', async () => {
+    const { b, org } = await h.owner(); const client = await h.client(b);
+    const odd = await category(b, `  Café & Co. / Receipts!! ${unique('x')}`);
+    const dated = (await b.upload('/documents', 'march.csv', csv('march'), { clientId: client.id, categoryId: odd, periodStart: '2026-03-01', periodEnd: '2026-03-31' }).expect(201)).body.id;
+    expect(await keyOf(dated)).toMatch(new RegExp(`^organizations/${org}/clients/${client.id}/2026/03/cafe-and-co-receipts-x-[a-z0-9-]+/${dated}/v1\\.csv$`));
+    await h.db.exec(`UPDATE organization_settings SET timezone = 'Pacific/Kiritimati' WHERE organization_id = $1`, [org]);
+    const undated = (await b.upload('/documents', 'loose.csv', csv('loose'), { clientId: client.id }).expect(201)).body.id;
+    const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Pacific/Kiritimati', year: 'numeric', month: '2-digit' }).formatToParts(new Date());
+    const ym = `${parts.find((p) => p.type === 'year')!.value}/${parts.find((p) => p.type === 'month')!.value}`;
+    expect(await keyOf(undated)).toBe(`organizations/${org}/clients/${client.id}/${ym}/other-documents/${undated}/v1.csv`);
+  });
+
+  it('turns concurrent replacements into distinct versions without overwriting', async () => {
+    const { b } = await h.owner(); const client = await h.client(b); const r = await request(b, client.id);
+    const doc = (await b.upload(`/documents/requests/${r.id}/items/${r.itemId}`, 'a.pdf', await pdf('v1')).expect(201)).body.id;
+    const [x, y] = [await pdf('concurrent x'), await pdf('concurrent y')];
+    const results = await Promise.all([x, y].map((data, i) => b.upload(`/documents/requests/${r.id}/items/${r.itemId}`, `c${i}.pdf`, data)));
+    expect(results.map((res) => res.status)).toEqual([201, 201]);
+    const rows = await h.db.many<{ n: number; key: string }>('SELECT version_number AS n, storage_key AS key FROM document_versions WHERE document_id = $1 ORDER BY version_number', [doc]);
+    expect(rows.map((row) => row.n)).toEqual([1, 2, 3]);
+    expect(rows.map((row) => row.key.split('/').pop())).toEqual(['v1.pdf', 'v2.pdf', 'v3.pdf']);
+    const stored = await Promise.all(rows.slice(1).map((row) => storage.read(row.key)));
+    expect(stored.map((s) => s.equals(x) || s.equals(y))).toEqual([true, true]);
+    expect(stored[0]!.equals(stored[1]!)).toBe(false);
+  });
+
+  it('keeps serving documents stored under earlier layouts, and continues their versions in the new layout', async () => {
+    const { b, org } = await h.owner(); const client = await h.client(b); const r = await request(b, client.id);
+    const v1 = await pdf('Stored before the restructuring');
+    const doc = (await b.upload(`/documents/requests/${r.id}/items/${r.itemId}`, 'old.pdf', v1).expect(201)).body.id;
+    const firstR2 = `organizations/${org}/clients/${client.id}/documents/${crypto.randomUUID()}`;
+    await storage.copy(await keyOf(doc), firstR2);
+    await h.db.exec('UPDATE document_versions SET storage_key = $2 WHERE document_id = $1', [doc, firstR2]);
+    const loose = (await b.upload('/documents', 'legacy.csv', csv('legacy'), { clientId: client.id }).expect(201)).body.id;
+    const legacy = `${org}/2025/${crypto.randomUUID()}`;
+    await storage.copy(await keyOf(loose), legacy);
+    await h.db.exec('UPDATE document_versions SET storage_key = $2 WHERE document_id = $1', [loose, legacy]);
+
+    expect((await bytes(b.get(`/documents/${doc}/file`)).expect(200)).body).toEqual(v1);
+    expect((await bytes(b.get(`/documents/${doc}/file?download=true`)).expect(200)).headers['content-disposition']).toMatch(/^attachment; filename="old.pdf"/);
+    expect((await bytes(b.get(`/documents/${loose}/file`)).expect(200)).body).toEqual(csv('legacy'));
+    const zip = await bytes(b.post('/documents/zip', { ids: [doc, loose] })).expect(200);
+    expect((zip.body as Buffer).includes('MISSING FILES.txt')).toBe(false);
+
+    // The request moves to another period; the replacement still follows the document's own period.
+    await h.db.exec(`UPDATE document_requests SET accounting_period_start = '2027-02-01', accounting_period_end = '2027-02-28' WHERE id = $1`, [r.id]);
+    const v2 = await pdf('Replacement after the restructuring');
+    await b.upload(`/documents/requests/${r.id}/items/${r.itemId}`, 'new.pdf', v2).expect(201);
+    expect(await keyOf(doc, 2)).toBe(`organizations/${org}/clients/${client.id}/2026/12/other-documents/${doc}/v2.pdf`);
+    expect(await keyOf(doc, 1)).toBe(firstR2);
+    const v1Id = ((await b.get(`/documents/${doc}`)).body.versions as { id: string; versionNumber: number }[]).find((v) => v.versionNumber === 1)!.id;
+    expect((await bytes(b.get(`/documents/${doc}/file?version=${v1Id}`)).expect(200)).body).toEqual(v1);
+    expect(await storage.exists(firstR2)).toBe(true);
   });
 
   if (provider === 'r2') {

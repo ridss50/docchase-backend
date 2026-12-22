@@ -6,7 +6,8 @@ import { Logger } from '@nestjs/common';
 import { AppConfig, parseEnv, resolveR2 } from '../../src/config/app-config';
 import { R2FileStorage } from '../../src/storage/r2-storage.service';
 import { StorageUnavailableError, StoredFileMissingError, StoredFileTooLargeError, isTransient, withRetry } from '../../src/storage/storage-errors';
-import { InvalidStorageKeyError, assertValidKey, isExampleKeyOf, isLegacyKey, keyOrganization, migratedKey, newKey } from '../../src/storage/storage-keys';
+import { FALLBACK_CATEGORY, categorySlug, monthInTimezone, monthOfDate, slugify, storageMonthFor, type RowQuery } from '../../src/storage/document-layout';
+import { InvalidStorageKeyError, assertValidKey, brandingKey, directoryOfDocumentKey, documentDirectory, documentVersionKey, exportKey, isDocumentKey, isExampleKeyOf, isLegacyKey, isOldDocumentLayout, keyOrganization, migratedKey, newKey, quarantineKey, type DocumentLocation } from '../../src/storage/storage-keys';
 import { createFileStorage } from '../../src/storage/storage.module';
 import { LocalFileStorage, collect } from '../../src/storage/storage.service';
 import { FAKE_R2_ENV, FakeS3, accessDenied, networkError } from '../fake-s3';
@@ -25,37 +26,103 @@ const configFor = (extra: Record<string, string> = {}): AppConfig => new AppConf
 const fastRetry = { attempts: 3, baseDelayMs: 1 };
 const r2With = (s3: FakeS3): R2FileStorage => new R2FileStorage(configFor(FAKE_R2_ENV), s3, fastRetry);
 
+const DOC = randomUUID();
+const docDir = (over: Partial<DocumentLocation> = {}): string => documentDirectory({ organizationId: ORG, clientId: CLIENT, documentId: DOC, period: { year: 2026, month: 12 }, categorySlug: 'bank-statements', ...over });
+
 describe('storage keys', () => {
-  it('builds tenant-scoped keys from server-generated ids only', () => {
-    const doc = newKey(ORG, { kind: 'document', clientId: CLIENT });
-    expect(doc).toMatch(new RegExp(`^organizations/${ORG}/clients/${CLIENT}/documents/[0-9a-f-]{36}$`));
-    expect(newKey(ORG, { kind: 'example' })).toMatch(new RegExp(`^organizations/${ORG}/examples/`));
-    expect(newKey(ORG, { kind: 'branding' })).toMatch(new RegExp(`^organizations/${ORG}/branding/`));
+  it('builds accounting-period document keys from validated parts only', () => {
+    expect(documentVersionKey(docDir(), 1, 'pdf')).toBe(`organizations/${ORG}/clients/${CLIENT}/2026/12/bank-statements/${DOC}/v1.pdf`);
+    expect(documentVersionKey(docDir(), 2, 'PDF')).toBe(`organizations/${ORG}/clients/${CLIENT}/2026/12/bank-statements/${DOC}/v2.pdf`);
+    expect(documentVersionKey(docDir({ period: { year: 2027, month: 3 } }), 3, 'csv')).toMatch(/\/2027\/03\/bank-statements\/[0-9a-f-]{36}\/v3\.csv$/);
+    for (const key of [documentVersionKey(docDir(), 1, 'pdf'), newKey(ORG, { kind: 'example' }), brandingKey(ORG), quarantineKey(ORG, 'png'), exportKey(ORG, randomUUID(), 'documents.zip')]) {
+      expect(() => assertValidKey(key)).not.toThrow();
+      expect(keyOrganization(key)).toBe(ORG);
+      expect(key).not.toContain('docchase-');
+    }
+    expect(brandingKey(ORG)).toMatch(new RegExp(`^organizations/${ORG}/branding/[0-9a-f-]{36}$`));
+    expect(quarantineKey(ORG, 'png')).toMatch(new RegExp(`^organizations/${ORG}/quarantine/[0-9a-f-]{36}\\.png$`));
     expect(newKey(ORG, { kind: 'example' })).not.toBe(newKey(ORG, { kind: 'example' }));
-    expect(keyOrganization(doc)).toBe(ORG);
   });
-  it('refuses traversal, foreign shapes and user-supplied ids', () => {
-    for (const bad of ['../etc/passwd', `organizations/${ORG}/../${OTHER}/examples/${randomUUID()}`, `organizations/${ORG}/examples/${randomUUID()}/../../x`, `/organizations/${ORG}/examples/${randomUUID()}`, `organizations/${ORG}/examples/name.pdf`, `organizations/${ORG}/exports/${randomUUID()}`, `${ORG}/2026/${randomUUID()}/x`, '']) {
+  it('refuses invalid ids, periods, slugs, versions, extensions and names', () => {
+    expect(() => docDir({ clientId: 'client/../../x' })).toThrow(InvalidStorageKeyError);
+    expect(() => docDir({ documentId: '../x' })).toThrow(InvalidStorageKeyError);
+    expect(() => docDir({ period: { year: 2026, month: 13 } })).toThrow(InvalidStorageKeyError);
+    expect(() => docDir({ period: { year: 2026, month: 0 } })).toThrow(InvalidStorageKeyError);
+    for (const slug of ['..', 'Bank Statements', 'a/b', '-x', 'x-', '', 'a'.repeat(61)]) expect(() => docDir({ categorySlug: slug })).toThrow(InvalidStorageKeyError);
+    expect(() => documentVersionKey(docDir(), 0, 'pdf')).toThrow(InvalidStorageKeyError);
+    expect(() => documentVersionKey(docDir(), 1, 'exe')).toThrow(InvalidStorageKeyError);
+    expect(() => documentVersionKey(`${docDir()}/..`, 1, 'pdf')).toThrow(InvalidStorageKeyError);
+    expect(() => exportKey(ORG, randomUUID(), '../x.zip')).toThrow(InvalidStorageKeyError);
+    expect(() => newKey('../x', { kind: 'example' })).toThrow(InvalidStorageKeyError);
+    for (const bad of ['../etc/passwd', `organizations/${ORG}/../${OTHER}/examples/${randomUUID()}`, `organizations/${ORG}/examples/${randomUUID()}/../../x`, `/organizations/${ORG}/examples/${randomUUID()}`, `organizations/${ORG}/examples/name.pdf`,
+      `organizations/${ORG}/exports/${randomUUID()}`, `${ORG}/2026/${randomUUID()}/x`, `${docDir()}/v1.exe`, `${docDir()}/v01.pdf`, `${docDir()}/../v1.pdf`, `docchase-documents/${docDir()}/v1.pdf`, '']) {
       expect(() => assertValidKey(bad)).toThrow(InvalidStorageKeyError);
     }
-    expect(() => newKey('../x', { kind: 'example' })).toThrow(InvalidStorageKeyError);
-    expect(() => newKey(ORG, { kind: 'document', clientId: 'client/../../x' })).toThrow(InvalidStorageKeyError);
+  });
+  it('keeps reading the keys of earlier layouts', () => {
+    const firstR2 = `organizations/${ORG}/clients/${CLIENT}/documents/${randomUUID()}`;
+    const legacy = `${ORG}/2025/${randomUUID()}`;
+    for (const key of [firstR2, legacy]) { expect(() => assertValidKey(key)).not.toThrow(); expect(isOldDocumentLayout(key)).toBe(true); expect(isDocumentKey(key)).toBe(false); }
+    expect(isOldDocumentLayout(documentVersionKey(docDir(), 1, 'pdf'))).toBe(false);
+    expect(isLegacyKey(legacy)).toBe(true);
+  });
+  it('finds the directory of an existing version only for the same document', () => {
+    const key = documentVersionKey(docDir(), 1, 'pdf');
+    expect(directoryOfDocumentKey(key, { organizationId: ORG, clientId: CLIENT, documentId: DOC })).toBe(docDir());
+    expect(directoryOfDocumentKey(key, { organizationId: OTHER, clientId: CLIENT, documentId: DOC })).toBeNull();
+    expect(directoryOfDocumentKey(key, { organizationId: ORG, clientId: CLIENT, documentId: randomUUID() })).toBeNull();
+    expect(directoryOfDocumentKey(`organizations/${ORG}/clients/${CLIENT}/documents/${DOC}`, { organizationId: ORG, clientId: CLIENT, documentId: DOC })).toBeNull();
   });
   it('accepts example keys only of the same organization and of the example kind', () => {
     expect(isExampleKeyOf(ORG, newKey(ORG, { kind: 'example' }))).toBe(true);
     expect(isExampleKeyOf(OTHER, newKey(ORG, { kind: 'example' }))).toBe(false);
-    expect(isExampleKeyOf(ORG, newKey(ORG, { kind: 'document', clientId: CLIENT }))).toBe(false);
-    expect(isExampleKeyOf(ORG, newKey(ORG, { kind: 'branding' }))).toBe(false);
+    expect(isExampleKeyOf(ORG, documentVersionKey(docDir(), 1, 'pdf'))).toBe(false);
+    expect(isExampleKeyOf(ORG, `organizations/${ORG}/clients/${CLIENT}/documents/${randomUUID()}`)).toBe(false);
+    expect(isExampleKeyOf(ORG, brandingKey(ORG))).toBe(false);
     expect(isExampleKeyOf(ORG, `${ORG}/2026/${randomUUID()}`)).toBe(true);
     expect(isExampleKeyOf(ORG, `${OTHER}/2026/${randomUUID()}`)).toBe(false);
   });
-  it('maps legacy keys to the current layout deterministically', () => {
+  it('maps legacy examples and logos to the current layout deterministically', () => {
     const object = randomUUID(); const legacy = `${ORG}/2025/${object}`;
-    expect(isLegacyKey(legacy)).toBe(true);
-    const target = migratedKey(legacy, { kind: 'document', clientId: CLIENT });
-    expect(target).toBe(`organizations/${ORG}/clients/${CLIENT}/documents/${object}`);
-    expect(migratedKey(legacy, { kind: 'document', clientId: CLIENT })).toBe(target);
-    expect(() => assertValidKey(target)).not.toThrow();
+    expect(migratedKey(legacy, { kind: 'example' })).toBe(`organizations/${ORG}/examples/${object}`);
+    expect(migratedKey(legacy, { kind: 'branding' })).toBe(`organizations/${ORG}/branding/${object}`);
+  });
+});
+
+describe('document layout', () => {
+  const cat = (name: string, created = '2026-01-01T00:00:00Z', id = randomUUID()) => ({ id, name, created });
+  it('makes readable, safe category slugs', () => {
+    const cases: [string, string][] = [['Bank Statements', 'bank-statements'], ['GST Returns', 'gst-returns'], ['Purchase Invoices', 'purchase-invoices'], ['Other Documents', 'other-documents'],
+      ['  Café & Co. / Receipts!! ', 'cafe-and-co-receipts'], ['../../etc/passwd', 'etc-passwd'], ['Q1   2026 -- VAT', 'q1-2026-vat'], ['ÉTATS FINANCIERS', 'etats-financiers']];
+    for (const [name, slug] of cases) expect(slugify(name)).toBe(slug);
+    expect(slugify('x'.repeat(100))).toHaveLength(60);
+    expect(slugify(`${'a'.repeat(59)} b`)).toBe('a'.repeat(59));
+    const chinese = cat('收据');
+    expect(categorySlug(chinese.id, [chinese])).toBe(`category-${chinese.id.slice(0, 8)}`);
+  });
+  it('keeps duplicate slugs apart, the oldest category keeping the plain slug', () => {
+    const older = cat('GST Returns', '2026-01-01T00:00:00Z'); const newer = cat('GST-Returns', '2026-02-01T00:00:00Z');
+    expect(categorySlug(older.id, [newer, older])).toBe('gst-returns');
+    expect(categorySlug(newer.id, [newer, older])).toBe(`gst-returns-${newer.id.slice(0, 8)}`);
+    expect(categorySlug(randomUUID(), [older])).toBe(FALLBACK_CATEGORY);
+  });
+  it('uses the start month of the accounting period, zero-padded', async () => {
+    const none: RowQuery = async () => { throw new Error('no query expected'); };
+    const january2027 = new Date('2027-01-15T10:00:00Z');
+    expect(await storageMonthFor(none, ORG, '2026-12-01', january2027)).toEqual({ year: 2026, month: 12 });
+    expect(await storageMonthFor(none, ORG, '2026-03-01', january2027)).toEqual({ year: 2026, month: 3 });
+    expect(await storageMonthFor(none, ORG, '2026-10-01', january2027)).toEqual({ year: 2026, month: 10 });
+    expect(await storageMonthFor(none, ORG, '2025-04-01', january2027)).toEqual({ year: 2025, month: 4 });
+    expect(documentVersionKey(docDir({ period: monthOfDate('2026-03-01') }), 1, 'pdf')).toContain('/2026/03/');
+  });
+  it('falls back to the upload month in the organization timezone, then UTC, never the server timezone', async () => {
+    const zone = (tz: string | null): RowQuery => async () => (tz === null ? [] : [{ tz }]);
+    const newYearsEveUtc = new Date('2026-12-31T20:00:00Z');
+    expect(await storageMonthFor(zone('Asia/Kolkata'), ORG, null, newYearsEveUtc)).toEqual({ year: 2027, month: 1 });
+    expect(await storageMonthFor(zone('America/New_York'), ORG, null, newYearsEveUtc)).toEqual({ year: 2026, month: 12 });
+    expect(await storageMonthFor(zone('Not/AZone'), ORG, null, newYearsEveUtc)).toEqual({ year: 2026, month: 12 });
+    expect(await storageMonthFor(zone(null), ORG, null, new Date('2027-01-01T00:30:00Z'))).toEqual({ year: 2027, month: 1 });
+    expect(monthInTimezone(new Date('2026-06-30T23:30:00Z'), 'Pacific/Kiritimati')).toEqual({ year: 2026, month: 7 });
   });
 });
 
@@ -115,7 +182,7 @@ describe('R2 storage (mocked S3 API)', () => {
   it('stores, describes, streams, reads and deletes an object', async () => {
     const s3 = new FakeS3(); const storage = r2With(s3);
     const data = Buffer.from('hello r2');
-    const key = await storage.storeBuffer(ORG, data, { kind: 'document', clientId: CLIENT }, { sha256: sha(data), contentType: 'text/csv' });
+    const key = await storage.storeBuffer(ORG, data, { kind: 'example' }, { sha256: sha(data), contentType: 'text/csv' });
     expect(s3.objects.get(key)).toMatchObject({ contentType: 'text/csv', cacheControl: 'private, no-store', metadata: { sha256: sha(data) } });
     expect(await storage.stat(key)).toEqual({ size: data.length, sha256: sha(data), contentType: 'text/csv' });
     const opened = await storage.open(key);
@@ -182,7 +249,7 @@ describe('local storage', () => {
   it('stores copies without consuming the source, and never overwrites', async () => {
     const storage = new LocalFileStorage(configFor()); await storage.onModuleInit();
     const file = path.join(dir, 'a.upload'); await fs.writeFile(file, 'abc');
-    const key = await storage.store(ORG, file, { kind: 'document', clientId: CLIENT });
+    const key = await storage.store(ORG, file, { kind: 'example' });
     expect(await fs.readFile(file, 'utf8')).toBe('abc');
     expect((await storage.read(key)).toString()).toBe('abc');
     expect(await storage.stat(key)).toMatchObject({ size: 3 });

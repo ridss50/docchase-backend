@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { Injectable, Logger } from '@nestjs/common';
 import { FILE_FORMATS, type FileFormat, type ItemStatus } from '@docchase/shared';
@@ -8,11 +9,13 @@ import { actorOf, type Actor, type AuthContext } from '../../common/context';
 import { AppError } from '../../common/errors';
 import { contentDisposition } from '../../common/utils/http';
 import { AppConfig } from '../../config/app-config';
-import { DatabaseService } from '../../database/database.service';
+import { DatabaseService, type SqlValue } from '../../database/database.service';
 import { TransactionService } from '../../database/transaction.service';
 import { JobsService, QUEUES } from '../../jobs/jobs.service';
 import { FileInspector, originalName, type InspectedFile } from '../../storage/file-inspector';
+import { categorySlugFor, storageMonthFor, type RowQuery } from '../../storage/document-layout';
 import { StoredFileMissingError } from '../../storage/storage-errors';
+import { directoryOfDocumentKey, documentDirectory, documentVersionKey } from '../../storage/storage-keys';
 import { FileStorage, type OpenedFile } from '../../storage/storage.service';
 import { ActivityService } from '../audit-logs/activity.service';
 import { ClientAccess } from '../clients/client-access';
@@ -21,7 +24,7 @@ import { RequestStateService } from '../requests/request-state.service';
 import { DocumentsRepository } from './documents.repository';
 
 interface ItemRow { id: string; requestId: string; name: string; categoryId: string | null; acceptedFormats: FileFormat[]; maxFileSizeMb: number; allowMultiple: boolean; status: ItemStatus; clientId: string; periodStart: string | null; periodEnd: string | null }
-interface ExistingDoc { id: string; status: string; currentVersion: number; sha256: string }
+interface ExistingDoc { id: string; status: string; currentVersion: number; sha256: string; storageKey: string; categoryId: string | null; periodStart: string | null; createdAt: Date }
 const safeName = (s: string): string => s.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '').slice(0, 120) || 'file';
 
 @Injectable()
@@ -32,18 +35,48 @@ export class DocumentsService {
     private readonly jobs: JobsService, private readonly activity: ActivityService, private readonly notifications: NotificationsService, private readonly access: ClientAccess, private readonly config: AppConfig,
   ) {}
 
+  private readonly rows: RowQuery = (sql, params) => this.db.many(sql, params as SqlValue[]);
+
   /**
-   * Inspects the upload while it is still in the local temporary directory, copies it to permanent storage under a new
-   * key, then runs `save` in a transaction. No transaction is held open during the upload. If saving fails, the new
-   * object is removed again, so a failed upload never leaves a record without a file or a file without a record.
-   * The temporary file is removed in every case.
+   * The key of a new version. A document keeps one directory for all its versions: when its current version already
+   * uses the accounting-period layout, the new one goes next to it, so renaming a category or editing a request never
+   * splits a document. Otherwise the directory comes from the document's own accounting period and category.
    */
-  private async withStoredFile<T>(organizationId: string, clientId: string, file: Express.Multer.File, rule: { formats: readonly FileFormat[]; maxMb: number }, save: (stored: { key: string; name: string; info: InspectedFile }) => Promise<T>): Promise<T> {
+  private async versionKey(organizationId: string, doc: { id: string; clientId: string; categoryId: string | null; periodStart: string | null; uploadedAt: Date; previousKey?: string | null }, version: number, extension: string): Promise<string> {
+    const directory = (doc.previousKey ? directoryOfDocumentKey(doc.previousKey, { organizationId, clientId: doc.clientId, documentId: doc.id }) : null)
+      ?? documentDirectory({
+        organizationId, clientId: doc.clientId, documentId: doc.id,
+        period: await storageMonthFor(this.rows, organizationId, doc.periodStart, doc.uploadedAt),
+        categorySlug: await categorySlugFor(this.rows, organizationId, doc.categoryId),
+      });
+    return documentVersionKey(directory, version, extension);
+  }
+
+  /**
+   * Inspects the upload while it is still in the local temporary directory, so nothing unchecked reaches permanent
+   * storage, then runs `save` in a transaction. `save` settles the document and version number under the request lock
+   * and calls `put` with the final key, so the version in the key is the one committed and two concurrent uploads can
+   * never claim the same key. If anything fails after the upload, the object is removed again, so there is never a
+   * record without a file or a file without a record. The temporary file is removed in every case.
+   */
+  private async withUpload<T>(file: Express.Multer.File, rule: { formats: readonly FileFormat[]; maxMb: number }, save: (upload: { name: string; info: InspectedFile; put: (key: string) => Promise<void> }) => Promise<T>): Promise<T> {
+    const uploaded: string[] = [];
     try {
       const name = originalName(file);
       const info = await this.inspector.inspect(file.path, name, { ...rule, maxMb: Math.min(rule.maxMb, this.config.env.MAX_UPLOAD_MB) });
-      const key = await this.storage.store(organizationId, file.path, { kind: 'document', clientId }, { sha256: info.sha256, contentType: info.mimeType });
-      try { return await this.tx.run(() => save({ key, name, info })); } catch (e) { await this.storage.discard(key); throw e; }
+      return await this.tx.run(() => save({
+        name, info,
+        put: async (key) => {
+          if (await this.db.one('SELECT 1 AS x FROM document_versions WHERE storage_key = $1', [key])) throw AppError.conflict('This document version already exists. Try the upload again.', 'VERSION_EXISTS');
+          // Only an object left behind by an earlier failed attempt can be here: no record uses it, and the lock keeps other uploads out.
+          if (await this.storage.exists(key)) await this.storage.remove(key);
+          await this.storage.putFile(key, file.path, { sha256: info.sha256, contentType: info.mimeType });
+          uploaded.push(key);
+        },
+      }));
+    } catch (e) {
+      for (const key of uploaded) await this.storage.discard(key);
+      throw e;
     } finally { await fs.rm(file.path, { force: true }); }
   }
 
@@ -53,23 +86,32 @@ export class DocumentsService {
       `SELECT i.id, i.request_id, i.name, i.category_id, i.accepted_formats, i.max_file_size_mb, i.allow_multiple, i.status, r.client_id, COALESCE(i.expected_period_start, r.accounting_period_start) AS period_start, COALESCE(i.expected_period_end, r.accounting_period_end) AS period_end
        FROM request_items i JOIN document_requests r ON r.id = i.request_id WHERE i.id = $1 AND i.request_id = $2 AND i.organization_id = $3`, [itemId, requestId, organizationId]).catch(() => null);
     if (!item) { await fs.rm(file.path, { force: true }); throw AppError.notFound('Checklist item'); }
-    return this.withStoredFile(organizationId, item.clientId, file, { formats: item.acceptedFormats, maxMb: item.maxFileSizeMb }, async ({ key, name, info }) => {
+    return this.withUpload(file, { formats: item.acceptedFormats, maxMb: item.maxFileSizeMb }, async ({ name, info, put }) => {
       const request = await this.state.lock(requestId);
       if (request.status === 'draft' || request.status === 'cancelled' || request.status === 'completed') throw AppError.conflict(`This request is ${request.status} and no longer accepts uploads`, 'REQUEST_CLOSED');
       if (item.status === 'not_applicable') throw AppError.conflict('This document is not needed any more', 'ITEM_WAIVED');
       const docs = await this.db.many<ExistingDoc>(
-        `SELECT d.id, d.status, d.current_version, v.sha256 FROM documents d JOIN document_versions v ON v.document_id = d.id AND v.version_number = d.current_version WHERE d.request_item_id = $1 AND d.deleted_at IS NULL ORDER BY d.created_at`, [itemId]);
+        `SELECT d.id, d.status, d.current_version, d.category_id, d.accounting_period_start AS period_start, d.created_at, v.sha256, v.storage_key FROM documents d JOIN document_versions v ON v.document_id = d.id AND v.version_number = d.current_version WHERE d.request_item_id = $1 AND d.deleted_at IS NULL ORDER BY d.created_at`, [itemId]);
       const target = this.chooseTarget(docs, item.allowMultiple, replaceDocumentId);
       if (docs.some((d) => d.sha256 === info.sha256)) throw AppError.conflict(target?.status === 'rejected' ? 'This is the same file that was rejected. Upload a corrected version.' : 'This exact file was already uploaded here', 'DUPLICATE_FILE');
       const byStaff = actor.type === 'user';
       // A replacement for a rejected file goes straight back to the reviewer; first uploads wait for "Submit for review".
       const status = byStaff || target?.status === 'rejected' ? 'under_review' : 'uploaded';
-      const id = target
-        ? (await this.db.get<{ id: string }>(`UPDATE documents SET current_version = current_version + 1, status = $2, submitted_at = CASE WHEN $2 = 'under_review' THEN now() END, display_name = $3 WHERE id = $1 RETURNING id`, [target.id, status, item.allowMultiple ? name : item.name])).id
-        : (await this.db.get<{ id: string }>(
-          `INSERT INTO documents (organization_id, client_id, request_id, request_item_id, category_id, display_name, status, accounting_period_start, accounting_period_end, submitted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $7 = 'under_review' THEN now() END) RETURNING id`,
-          [organizationId, item.clientId, requestId, itemId, item.categoryId, item.allowMultiple ? name : item.name, status, item.periodStart, item.periodEnd])).id;
+      // The document id is chosen here, before the row exists, because the object key contains it.
+      const id = target?.id ?? randomUUID();
       const version = (target?.currentVersion ?? 0) + 1;
+      // A replacement keeps the document's original accounting period and category, whatever the request says now.
+      const key = await this.versionKey(organizationId, target
+        ? { id, clientId: item.clientId, categoryId: target.categoryId, periodStart: target.periodStart, uploadedAt: new Date(target.createdAt), previousKey: target.storageKey }
+        : { id, clientId: item.clientId, categoryId: item.categoryId, periodStart: item.periodStart, uploadedAt: new Date() }, version, info.extension);
+      await put(key);
+      if (target) {
+        await this.db.exec(`UPDATE documents SET current_version = current_version + 1, status = $2, submitted_at = CASE WHEN $2 = 'under_review' THEN now() END, display_name = $3 WHERE id = $1`, [target.id, status, item.allowMultiple ? name : item.name]);
+      } else {
+        await this.db.exec(
+          `INSERT INTO documents (id, organization_id, client_id, request_id, request_item_id, category_id, display_name, status, accounting_period_start, accounting_period_end, submitted_at) VALUES ($10, $1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $7 = 'under_review' THEN now() END)`,
+          [organizationId, item.clientId, requestId, itemId, item.categoryId, item.allowMultiple ? name : item.name, status, item.periodStart, item.periodEnd, id]);
+      }
       await this.addVersion(organizationId, id, version, key, name, info, actor);
       await this.db.exec('UPDATE request_items SET unavailable_at = NULL, unavailable_reason = NULL WHERE id = $1', [itemId]);
       await this.activity.log({ organizationId, actor, action: version > 1 ? 'document.replaced' : 'document.uploaded', entityType: 'document', entityId: id, clientId: item.clientId, requestId, summary: `${version > 1 ? `Uploaded version ${version} of` : 'Uploaded'} ${item.name}`, changes: { filename: name, version } });
@@ -98,9 +140,12 @@ export class DocumentsService {
   /** A document that staff add directly to a client's folder, outside any request. */
   async uploadLoose(ctx: AuthContext, input: { clientId: string; categoryId?: string | undefined; periodStart?: string | undefined; periodEnd?: string | undefined; displayName?: string | undefined }, file: Express.Multer.File): Promise<{ id: string }> {
     try { await this.access.assertClient(ctx, input.clientId); } catch (e) { await fs.rm(file.path, { force: true }); throw e; }
-    return this.withStoredFile(ctx.organizationId, input.clientId, file, { formats: FILE_FORMATS, maxMb: 25 }, async ({ key, name, info }) => {
-      const { id } = await this.db.get<{ id: string }>(`INSERT INTO documents (organization_id, client_id, category_id, display_name, status, accounting_period_start, accounting_period_end, submitted_at) VALUES ($1, $2, $3, $4, 'approved', $5, $6, now()) RETURNING id`,
-        [ctx.organizationId, input.clientId, input.categoryId, input.displayName || name, input.periodStart, input.periodEnd]);
+    return this.withUpload(file, { formats: FILE_FORMATS, maxMb: 25 }, async ({ name, info, put }) => {
+      const id = randomUUID();
+      const key = await this.versionKey(ctx.organizationId, { id, clientId: input.clientId, categoryId: input.categoryId ?? null, periodStart: input.periodStart ?? null, uploadedAt: new Date() }, 1, info.extension);
+      await put(key);
+      await this.db.exec(`INSERT INTO documents (id, organization_id, client_id, category_id, display_name, status, accounting_period_start, accounting_period_end, submitted_at) VALUES ($7, $1, $2, $3, $4, 'approved', $5, $6, now())`,
+        [ctx.organizationId, input.clientId, input.categoryId, input.displayName || name, input.periodStart, input.periodEnd, id]);
       await this.addVersion(ctx.organizationId, id, 1, key, name, info, actorOf(ctx));
       await this.activity.log({ organizationId: ctx.organizationId, actor: actorOf(ctx), action: 'document.uploaded', entityType: 'document', entityId: id, clientId: input.clientId, summary: `Added ${input.displayName || name}` });
       return { id };

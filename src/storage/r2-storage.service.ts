@@ -1,7 +1,7 @@
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import type { Readable } from 'node:stream';
-import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { AppError } from '../common/errors';
 import { AppConfig, resolveR2 } from '../config/app-config';
 import { DEFAULT_RETRY, StorageUnavailableError, StoredFileMissingError, describeError, withRetry, type RetryOptions } from './storage-errors';
@@ -138,5 +138,11 @@ export class R2FileStorage extends FileStorage {
   async remove(key: string): Promise<void> {
     assertValidKey(key);
     await this.call('delete', key, () => this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key })));
+  }
+  /** Server-side copy inside the bucket: no bytes pass through this server. Metadata, including the SHA-256, is kept. */
+  async copy(sourceKey: string, targetKey: string): Promise<void> {
+    assertValidKey(sourceKey); assertValidKey(targetKey);
+    const source = `${this.bucket}/${sourceKey.split('/').map(encodeURIComponent).join('/')}`;
+    await this.call('copy', targetKey, () => this.client.send(new CopyObjectCommand({ Bucket: this.bucket, Key: targetKey, CopySource: source, MetadataDirective: 'COPY' })));
   }
 }

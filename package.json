@@ -26,6 +26,7 @@
     "db:reset": "pnpm build && node dist/scripts/db-reset.js && node migrate.mjs up && node dist/scripts/seed.js",
     "jobs:simulate": "node dist/scripts/simulate.js",
     "storage:migrate": "pnpm build && node dist/scripts/storage-migrate.js",
+    "storage:restructure": "pnpm build && node dist/scripts/storage-restructure.js",
     "storage:smoke": "pnpm build && node dist/scripts/r2-smoke.js",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "pnpm build:shared && tsc -p tsconfig.json --noEmit",

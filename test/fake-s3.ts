@@ -13,12 +13,15 @@ export class FakeS3 implements S3Sender {
   readonly objects = new Map<string, StoredObject>();
   readonly calls: { command: string; key?: string }[] = [];
   private faults: Fault[] = [];
+  private readonly commandFaults = new Map<string, () => Error>();
   destroyed = false;
 
   /** The next calls fail with these errors, in order. */
   failNext(...faults: Fault[]): void { this.faults.push(...faults); }
   failAlways(fault: () => Error): void { this.faults = Array.from({ length: 1000 }, fault); }
-  heal(): void { this.faults = []; }
+  /** Every call of one command fails, the others work, until heal(). */
+  failCommand(command: string, fault: () => Error): void { this.commandFaults.set(command, fault); }
+  heal(): void { this.faults = []; this.commandFaults.clear(); }
   destroy(): void { this.destroyed = true; }
 
   async send(command: unknown): Promise<unknown> {
@@ -26,7 +29,7 @@ export class FakeS3 implements S3Sender {
     const input = (command as { input: { Bucket: string; Key?: string; Body?: unknown; ContentType?: string; Metadata?: Record<string, string>; CacheControl?: string; ContentLength?: number } }).input;
     this.calls.push({ command: name, key: input.Key });
     const fault = this.faults.shift();
-    const error = typeof fault === 'function' ? fault(name) : fault;
+    const error = this.commandFaults.get(name)?.() ?? (typeof fault === 'function' ? fault(name) : fault);
     if (error) {
       if (input.Body instanceof Readable) input.Body.resume();
       throw error;
@@ -50,6 +53,13 @@ export class FakeS3 implements S3Sender {
         return { ContentLength: o.body.length, ContentType: o.contentType, Metadata: o.metadata ?? {} };
       }
       case 'DeleteObject': this.objects.delete(key); return {};
+      case 'CopyObject': {
+        const source = decodeURIComponent((input as unknown as { CopySource: string }).CopySource.split('/').slice(1).join('/'));
+        const o = this.objects.get(source);
+        if (!o) throw awsError('NoSuchKey', 404);
+        this.objects.set(key, { ...o, body: Buffer.from(o.body) });
+        return {};
+      }
       default: throw new Error(`FakeS3 does not support ${name}`);
     }
   }
