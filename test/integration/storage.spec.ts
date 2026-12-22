@@ -82,7 +82,7 @@ describe.each(['local', 'r2'] as const)('document storage (%s)', (provider) => {
   it('accepts client portal uploads into the client folder', async () => {
     const { b, org } = await h.owner(); const client = await h.client(b); const r = await request(b, client.id);
     await h.deliver(org);
-    const portal = await h.browser().openPortal(h.mailTo(client.email, /Documents needed/)[0]!.content.link!);
+    const portal = await h.browser().openPortal(h.mailTo(client.email, /Document Request/)[0]!.content.link!);
     const data = await pdf('From the portal');
     await portal.upload(`/portal/items/${r.itemId}/upload`, 'scan.pdf', data).expect(201);
     const doc = (await b.get(`/requests/${r.id}`)).body.sections[0].items[0].documents[0].id;

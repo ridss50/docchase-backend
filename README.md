@@ -1,6 +1,6 @@
 # DocChase backend
 
-The REST API and background worker for DocChase, a local multi-tenant app that lets accounting firms collect documents from clients. This repository also holds the database migrations, uploaded files, and the scripts that start a portable PostgreSQL and Mailpit. No Docker, Redis, cloud services or paid APIs are used, and no email ever leaves the machine.
+The REST API and background worker for DocChase, a local multi-tenant app that lets accounting firms collect documents from clients. This repository also holds the database migrations, uploaded files, and the scripts that start a portable PostgreSQL and Mailpit. No Docker or Redis is needed. In development no email leaves the machine (it goes to Mailpit); in production documents are stored in Cloudflare R2 and emails are sent through Resend (see [docs/email.md](docs/email.md)).
 
 The web app is a separate repository, `docchase-frontend`, and talks to this API at http://localhost:4000/api/v1.
 
@@ -62,6 +62,7 @@ Development only. Every account uses the password `Demo-2026-local`.
 | `pnpm db:reset` | **Deletes everything** in `DATABASE_URL`, migrates and seeds. Refuses any database not named `docchase_dev`, `docchase_test` or `docchase_e2e` |
 | `pnpm jobs:simulate 2027-01-01` | Runs the scheduled jobs of all organizations as if it were that date |
 | `pnpm storage:smoke` | Optional check of the real Cloudflare R2 bucket with harmless test objects |
+| `pnpm email:smoke` | Optional check of the email provider: `EMAIL_SMOKE_TO=you@example.com pnpm email:smoke --send`. See [docs/email.md](docs/email.md) |
 | `pnpm storage:migrate` | Dry run of moving existing local documents to R2; add `--execute` to do it. See [docs/storage.md](docs/storage.md) |
 | `pnpm storage:restructure` | Dry run of moving documents stored in an earlier layout to the accounting-period folders; add `--execute`. See [docs/storage.md](docs/storage.md) |
 | `pnpm lint`, `typecheck`, `format` | Static checks and formatting |
@@ -87,11 +88,11 @@ All settings are in `.env`, and `.env.example` explains each one. If you change 
 | PostgreSQL is not reachable | `pnpm services`, or start your PostgreSQL service |
 | The database has no tables yet | `pnpm db:migrate` |
 | Port 4000 is already used | Stop the process named in the message |
-| Emails do not arrive | Check that Mailpit and the worker are running. Failed emails are retried up to 5 times, and Email Templates > Email history shows the reason |
+| Emails do not arrive | Locally, check that Mailpit is running. Emails are sent right after the action (`EMAIL_DELIVERY=immediate`); failed ones are retried up to 5 times, and Email Templates > History shows the reason |
 | A bulk request stays at "waiting" | The worker is not running. `pnpm dev` starts it |
 
 ## Documentation
 
-[Architecture](docs/architecture.md), [Database](docs/database.md), [Workflows and formulas](docs/workflows.md), [API](docs/api.md), [Document storage](docs/storage.md), [Progress and limitations](docs/PROGRESS.md)
+[Architecture](docs/architecture.md), [Database](docs/database.md), [Workflows and formulas](docs/workflows.md), [API](docs/api.md), [Document storage](docs/storage.md), [Email](docs/email.md), [Progress and limitations](docs/PROGRESS.md)
 
 This is a local application with synthetic data. It has had no independent security review and makes no claim of compliance certification or production readiness.

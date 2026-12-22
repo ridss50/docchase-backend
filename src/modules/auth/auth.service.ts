@@ -20,7 +20,7 @@ import { SessionStore } from './session.store';
 export interface ClientInfo { ip: string | undefined; userAgent: string | undefined }
 export type NewSession = { token: string; expiresAt: Date };
 export const hashPassword = (value: string): Promise<string> => argon2.hash(value, { type: argon2.argon2id, memoryCost: 19_456, timeCost: 2, parallelism: 1 });
-interface InvitationRow { id: string; organizationId: string; organizationName: string; email: string; fullName: string; role: RoleKey; userExists: boolean }
+interface InvitationRow { id: string; organizationId: string; organizationName: string; email: string; fullName: string; role: RoleKey; userExists: boolean; invitedBy: string }
 
 @Injectable()
 export class AuthService {
@@ -79,13 +79,18 @@ export class AuthService {
       await this.db.exec('UPDATE users SET password_hash = $2, email_verified_at = COALESCE(email_verified_at, now()) WHERE id = $1', [row.userId, hash]);
       await this.db.exec('UPDATE password_reset_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL', [row.userId]);
       await this.db.exec('UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [row.userId]);
+      await this.outbox.enqueue(null, 'password_changed', `password-changed:${row.userId}:${randomUUID()}`, { kind: 'user', userId: row.userId });
     });
   }
   async verifyEmail(token: string): Promise<void> {
     await this.tx.run(async () => {
       const row = await this.db.one<{ userId: string }>('UPDATE email_verification_tokens SET used_at = COALESCE(used_at, now()) WHERE token_hash = $1 AND expires_at > now() RETURNING user_id', [hashToken(token)]);
       if (!row) throw AppError.invalid('This verification link is invalid or has expired', 'INVALID_TOKEN');
-      await this.db.exec('UPDATE users SET email_verified_at = COALESCE(email_verified_at, now()) WHERE id = $1', [row.userId]);
+      // The welcome email goes out once, when the address is confirmed for the first time.
+      const first = await this.db.one<{ organizationId: string | null }>(
+        `UPDATE users u SET email_verified_at = now() WHERE u.id = $1 AND u.email_verified_at IS NULL
+         RETURNING (SELECT m.organization_id FROM organization_members m WHERE m.user_id = u.id AND m.status = 'active' ORDER BY m.created_at LIMIT 1) AS organization_id`, [row.userId]);
+      if (first) await this.outbox.enqueue(first.organizationId, 'welcome', `welcome:${row.userId}`, { kind: 'user', userId: row.userId });
     });
   }
   async resendVerification(ctx: AuthContext): Promise<void> {
@@ -98,6 +103,7 @@ export class AuthService {
     await this.tx.run(async () => {
       await this.db.exec('UPDATE users SET password_hash = $2 WHERE id = $1', [ctx.userId, hash]);
       await this.db.exec('UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL', [ctx.userId, ctx.sessionId]);
+      await this.outbox.enqueue(null, 'password_changed', `password-changed:${ctx.userId}:${randomUUID()}`, { kind: 'user', userId: ctx.userId });
     });
   }
   listSessions(ctx: AuthContext) {
@@ -110,7 +116,7 @@ export class AuthService {
 
   private async findInvitation(token: string): Promise<InvitationRow> {
     const row = await this.db.one<InvitationRow>(
-      `SELECT i.id, i.organization_id, o.name AS organization_name, i.email, i.full_name, r.key AS role, EXISTS (SELECT 1 FROM users u WHERE u.email = i.email) AS user_exists
+      `SELECT i.id, i.organization_id, o.name AS organization_name, i.email, i.full_name, r.key AS role, i.invited_by, EXISTS (SELECT 1 FROM users u WHERE u.email = i.email) AS user_exists
        FROM invitations i JOIN organizations o ON o.id = i.organization_id JOIN roles r ON r.id = i.role_id
        WHERE i.token_hash = $1 AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now() FOR UPDATE OF i`, [hashToken(token)]);
     if (!row) throw AppError.invalid('This invitation is invalid, expired or already used', 'INVALID_TOKEN');
@@ -136,6 +142,7 @@ export class AuthService {
       }
       await this.orgs.addMember(inv.organizationId, userId, inv.role);
       await this.db.exec('UPDATE invitations SET accepted_at = now() WHERE id = $1', [inv.id]);
+      if (inv.invitedBy !== userId) await this.outbox.enqueue(inv.organizationId, 'invitation_accepted', `invite-accepted:${inv.id}`, { kind: 'staff', userId: inv.invitedBy, memberUserId: userId });
       await this.activity.log({ organizationId: inv.organizationId, actor: { type: 'user', userId, name: input.fullName || inv.fullName }, action: 'team.joined', entityType: 'member', entityId: userId, summary: `Joined as ${inv.role}` });
       return this.sessions.createStaff(userId, inv.organizationId, info.ip, info.userAgent);
     });

@@ -34,6 +34,8 @@ The portal works the same way with `POST /portal/exchange` and `GET /portal/requ
 | 429 | Too many attempts (sign-in and portal links) |
 | 503 | `STORAGE_UNAVAILABLE`: document storage could not be reached after retries. Safe to retry later |
 
+Email endpoints (history, retry, webhooks, limits) are described in [email.md](email.md).
+
 ## Resources
 
 `/auth` `/users/me` `/organizations` `/team` `/settings` `/clients` (with `/contacts` and `/notes`) `/requests` `/request-templates` `/uploads` `/documents` `/reviews` `/recurring-requests` `/reminders` `/email-templates` `/email-logs` `/dashboard` `/calendar` `/search` `/reports` `/notifications` `/activity-logs` `/portal` and, in development, `/dev/simulate`

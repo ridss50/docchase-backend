@@ -134,7 +134,7 @@ describe('storage configuration', () => {
   });
   it('never falls back to local storage silently in production', () => {
     expect(() => parseEnv({ ...BASE, NODE_ENV: 'production' })).toThrow(/STORAGE_PROVIDER: must be set in production/);
-    expect(parseEnv({ ...BASE, NODE_ENV: 'production', ...FAKE_R2_ENV }).STORAGE_PROVIDER).toBe('r2');
+    expect(parseEnv({ ...BASE, NODE_ENV: 'production', WEB_URL: 'https://app.example.com', API_URL: 'https://api.example.com', ...FAKE_R2_ENV }).STORAGE_PROVIDER).toBe('r2');
   });
   it('names every missing R2 variable without repeating any value', () => {
     const secret = 'super-secret-value-that-must-not-leak';

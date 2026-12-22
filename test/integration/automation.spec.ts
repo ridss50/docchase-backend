@@ -106,9 +106,13 @@ describe('reminders', () => {
     const { b, org } = await h.owner(); const c = await h.client(b); await send(b, c.id);
     h.failMail = true;
     try { for (let i = 0; i < 5; i++) await h.deliver(org); } finally { h.failMail = false; }
-    expect((await b.get('/email-logs?status=failed')).body.data.filter((e: { type: string }) => e.type === 'document_request')).toHaveLength(5);
+    // One history row per message, with every attempt counted on it.
+    const failed = (await b.get('/email-logs?status=failed')).body.data.filter((e: { type: string }) => e.type === 'document_request');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ deliveryStatus: 'failed', attemptCount: 5, canRetry: true, error: 'SMTP down' });
     expect((await b.get('/notifications')).body.data.map((n: { type: string }) => n.type)).toContain('email_failed');
-    expect((await h.db.get<{ n: number }>('SELECT count(*) AS n FROM portal_access_tokens WHERE organization_id = $1', [org])).n).toBe(0);
+    // The link of a message that could not be delivered never works.
+    expect((await h.db.get<{ n: number }>('SELECT count(*) AS n FROM portal_access_tokens WHERE organization_id = $1 AND revoked_at IS NULL', [org])).n).toBe(0);
   });
 });
 

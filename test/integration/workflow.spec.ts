@@ -19,7 +19,7 @@ describe('mandatory acceptance workflow', () => {
     expect(summary.requiredCount).toBe(10);
     const id = (await acc.b.post('/requests', { clientId: client.id, templateId: template.id, title: 'December 2026 Monthly Bookkeeping', dueDate: DUE, periodStart: '2026-12-01', periodEnd: '2026-12-31', sections: template.sections, send: true }).expect(201)).body.id;
     await h.deliver(org);
-    const [invite] = h.mailTo(client.email, /Documents needed/);
+    const [invite] = h.mailTo(client.email, /Document Request/);
     expect(invite!.content.body).toContain('Bank Statement');
     expect(invite!.content.link).toMatch(/^http:\/\/localhost:3000\/portal\/request\/[\w-]{43}$/);
 
@@ -107,7 +107,8 @@ describe('portal security', () => {
     await live.upload(`/portal/items/${item.id}/upload`, 'a.pdf', await pdf('x')).expect(401);
     expect(await exchange('http://x/nope')).toBe('LINK_INVALID');
     await h.deliver(org);
-    expect(h.mailTo(client.email)).toHaveLength(0);
+    // Only the cancellation notice: it carries no link, and nothing else goes out for a cancelled request.
+    expect(h.mailTo(client.email).map((m) => [m.content.subject, m.content.link])).toEqual([['No longer needed: Books', undefined]]);
   });
   it('keeps clients apart and hides internal data', async () => {
     const { b, org } = await h.owner(); const one = await h.client(b); const two = await h.client(b);

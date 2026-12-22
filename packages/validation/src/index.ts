@@ -178,4 +178,4 @@ export const reportQuery = z.object({
   from: isoDate, to: isoDate, clientId: optUuid, assignedUserId: optUuid, categoryId: optUuid, status: csv(REQUEST_STATUSES), format: z.enum(['json', 'csv', 'xlsx', 'pdf']).default('json'),
 }).refine((r) => r.from <= r.to, { message: 'The start date must be before the end date', path: ['to'] });
 export const activityQuery = list.extend({ clientId: optUuid, requestId: optUuid, userId: optUuid, entityType: z.string().max(40).optional(), from: optDate, to: optDate });
-export const emailLogQuery = list.extend({ status: csv(['sent', 'failed'] as const), type: z.string().max(40).optional(), clientId: optUuid, requestId: optUuid });
+export const emailLogQuery = list.extend({ status: csv(['sent', 'failed'] as const), deliveryStatus: csv(['pending', 'processing', 'accepted', 'delayed', 'delivered', 'failed', 'bounced', 'complained', 'suppressed', 'cancelled'] as const), type: z.string().max(40).optional(), clientId: optUuid, requestId: optUuid });

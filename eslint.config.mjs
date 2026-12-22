@@ -11,5 +11,5 @@ export default ts.config(
     'no-restricted-imports': ['error', { paths: ['prisma', '@prisma/client', 'typeorm', 'sequelize', 'drizzle-orm', 'knex', 'kysely'] }],
   } },
   { files: ['**/*.{js,cjs}'], languageOptions: { sourceType: 'commonjs', globals: { ...globals.node, ...globals.jest } }, rules: { '@typescript-eslint/no-require-imports': 'off' } },
-  { files: ['src/**/filters/*.ts', 'src/common/utils/*.ts', 'src/modules/documents/*.ts', 'src/storage/*.ts'], rules: { 'no-control-regex': 'off' } },
+  { files: ['src/**/filters/*.ts', 'src/common/utils/*.ts', 'src/modules/documents/*.ts', 'src/storage/*.ts', 'src/mail/*.ts', 'src/config/app-config.ts'], rules: { 'no-control-regex': 'off' } },
 );

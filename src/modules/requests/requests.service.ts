@@ -113,6 +113,8 @@ export class RequestsService {
       await this.revoke(id);
       await this.reminders.cancel(id);
       await this.log(ctx, r, 'request.cancelled', `Cancelled ${r.title}`, reason ? { reason } : undefined);
+      // Only clients who were asked for documents hear that they are no longer needed.
+      if (r.status !== 'draft') await this.outbox.enqueueForRequest(ctx.organizationId, id, 'request_cancelled', `cancelled:${id}`);
     });
   }
   async complete(ctx: AuthContext, id: string): Promise<void> {
@@ -174,6 +176,8 @@ export class RequestsService {
     await this.requireOpen(ctx, id);
     const found = await this.db.one('SELECT id FROM request_recipients WHERE id = $1 AND request_id = $2', [recipientId, id]);
     if (!found) throw AppError.notFound('Recipient');
+    const recent = await this.db.one(`SELECT 1 AS x FROM notification_outbox WHERE organization_id = $1 AND type = 'document_request' AND payload->>'recipientId' = $2 AND created_at > now() - interval '2 minutes'`, [ctx.organizationId, recipientId]);
+    if (recent) throw new AppError(429, 'RESEND_TOO_SOON', 'A link was emailed to this contact less than two minutes ago. Wait a moment before sending another.');
     await this.tx.run(() => this.outbox.enqueue(ctx.organizationId, 'document_request', `request:${id}:link:${randomUUID()}`, { kind: 'request', requestId: id, recipientId }));
   }
   private async revoke(requestId: string): Promise<number> {

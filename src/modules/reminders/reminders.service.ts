@@ -86,11 +86,13 @@ export class RemindersService {
     const request = await this.access.assertRequest(ctx, requestId);
     if (!OPEN_REQUEST_STATUSES.includes(request.status)) throw AppError.conflict(`This request is ${request.status}, so no reminder is needed`);
     return this.tx.run(async () => {
-      const r = await this.db.get<{ dueDate: string; overdue: boolean; pending: number; recent: number }>(
+      const r = await this.db.get<{ dueDate: string; overdue: boolean; pending: number; recent: number; today: number }>(
         `SELECT r.due_date, r.due_date < ${orgToday('r.organization_id')} AS overdue, (SELECT count(*) FROM request_items ri WHERE ri.request_id = r.id AND ri.is_required AND (ri.status = 'rejected' OR (ri.status = 'pending' AND ri.unavailable_at IS NULL))) AS pending,
-          (SELECT count(*) FROM scheduled_reminders s WHERE s.request_id = r.id AND s.kind = 'manual' AND s.created_at > now() - interval '1 minute') AS recent FROM document_requests r WHERE r.id = $1 FOR UPDATE OF r`, [requestId]);
+          (SELECT count(*) FROM scheduled_reminders s WHERE s.request_id = r.id AND s.kind = 'manual' AND s.created_at > now() - interval '1 minute') AS recent,
+          (SELECT count(*) FROM scheduled_reminders s WHERE s.request_id = r.id AND s.kind = 'manual' AND s.created_at > now() - interval '24 hours') AS today FROM document_requests r WHERE r.id = $1 FOR UPDATE OF r`, [requestId]);
       if (!r.pending) throw AppError.conflict('Nothing is missing, so there is nothing to remind about', 'NOTHING_PENDING');
       if (r.recent) throw AppError.conflict('A reminder was sent less than a minute ago', 'DUPLICATE_REMINDER');
+      if (r.today >= 5) throw new AppError(429, 'TOO_MANY_REMINDERS', 'Five reminders were already sent for this request today. Try again tomorrow.');
       const reminder = await this.db.get<{ id: string }>(`INSERT INTO scheduled_reminders (organization_id, request_id, kind, due_date, scheduled_for, status, pending_count, processed_at) VALUES ($1, $2, 'manual', $3, now(), 'queued', $4, now()) RETURNING id`, [ctx.organizationId, requestId, r.dueDate, r.pending]);
       const queued = await this.outbox.enqueueForRequest(ctx.organizationId, requestId, r.overdue ? 'overdue_reminder' : 'upcoming_deadline', `reminder:${reminder.id}`, { reminderId: reminder.id });
       if (!queued) throw AppError.conflict('This client has no contact with portal access');

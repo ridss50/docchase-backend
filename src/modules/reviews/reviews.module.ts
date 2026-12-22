@@ -64,7 +64,7 @@ export class ReviewsService {
       await this.activity.log({ organizationId: ctx.organizationId, actor: actorOf(ctx), action: 'document.rejected', entityType: 'document', entityId: doc.id, clientId: doc.clientId, requestId: doc.requestId, summary: `${resubmission ? 'Asked for a replacement of' : 'Rejected'} ${doc.displayName}: ${REJECTION_REASONS[input.reason]}`, changes: { reason: input.reason, instructions: input.instructions } });
       if (assignedUserId && assignedUserId !== ctx.userId) await this.notifications.notify({ organizationId: ctx.organizationId, userIds: [assignedUserId], type: 'document_rejected', title: `${doc.displayName} rejected`, body: `${companyName}: ${title}`, link: `/requests/${doc.requestId}` });
       const requestStatus = await this.state.apply(doc.requestId, 'review', actorOf(ctx));
-      await this.outbox.enqueueForRequest(ctx.organizationId, doc.requestId, resubmission ? 'resubmission_request' : 'document_rejection', `reject:${review.id}`, { itemIds: [doc.requestItemId] });
+      await this.outbox.enqueueForRequest(ctx.organizationId, doc.requestId, resubmission ? 'resubmission_request' : 'document_rejection', `reject:${review.id}`, { itemIds: [doc.requestItemId], reviewId: review.id });
       return { requestStatus, nextDocumentId: await this.next(ctx, doc) };
     });
   }

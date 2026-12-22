@@ -84,7 +84,13 @@ export interface ReminderRow {
   pendingDocuments: string[]; deliveryStatus: string | null; remindersPaused: boolean;
 }
 export interface EmailTemplate { type: EmailType; label: string; subject: string; body: string; isCustomized: boolean; updatedAt: string | null }
-export interface EmailLog { id: string; type: string; toEmail: string; toName: string | null; subject: string; body: string; status: 'sent' | 'failed'; error: string | null; clientName: string | null; requestId: string | null; requestTitle: string | null; createdAt: string }
+export type EmailDeliveryStatus = 'pending' | 'processing' | 'accepted' | 'delayed' | 'delivered' | 'failed' | 'bounced' | 'complained' | 'suppressed' | 'cancelled';
+/** `status` is the original two-value summary; `deliveryStatus` distinguishes accepted by the provider from delivered. */
+export interface EmailLog {
+  id: string; type: string; toEmail: string; toName: string | null; subject: string; body: string; status: 'sent' | 'failed'; deliveryStatus: EmailDeliveryStatus; provider: string | null;
+  attemptCount: number; lastAttemptAt: string | null; acceptedAt: string | null; deliveredAt: string | null; failedAt: string | null; error: string | null;
+  clientName: string | null; requestId: string | null; requestTitle: string | null; createdAt: string; canRetry: boolean;
+}
 export interface Notification { id: string; type: NotificationType; title: string; body: string; link: string | null; readAt: string | null; createdAt: string }
 export interface ActivityLog { id: string; actorType: 'user' | 'client' | 'system'; actorName: string; action: string; entityType: string; entityId: string | null; clientId: string | null; clientName: string | null; requestId: string | null; summary: string; changes: Record<string, unknown>; createdAt: string }
 

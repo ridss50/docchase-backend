@@ -123,6 +123,9 @@ export class PortalService {
       const { key } = await this.db.get<{ key: string }>(`SELECT to_char(now(), 'YYYYMMDDHH24MISSUS') AS key`);
       await this.activity.log({ organizationId: ctx.organizationId, actor: portalActor(ctx), action: 'request.submitted', entityType: 'request', entityId: r.id, clientId: r.clientId, requestId: r.id, summary: `Submitted ${n} document${n === 1 ? '' : 's'} for review` });
       await this.outbox.enqueue(ctx.organizationId, 'submission_confirmation', `submitted:${r.id}:${key}`, { kind: 'request', requestId: r.id, recipientId: ctx.recipientId });
+      // One email to the responsible staff per submission, saying whether everything required is now in.
+      const { missing } = await this.db.get<{ missing: number }>(`SELECT count(*)::int AS missing FROM request_items WHERE request_id = $1 AND is_required AND (status = 'rejected' OR (status = 'pending' AND unavailable_at IS NULL))`, [r.id]);
+      await this.outbox.enqueueForStaff(ctx.organizationId, missing ? 'client_submission' : 'documents_received', `submitted-staff:${r.id}:${key}`, r.assignedUserId, { requestId: r.id });
       await this.notifications.notify({ organizationId: ctx.organizationId, userIds: [r.assignedUserId], type: 'request_submitted', title: `${r.companyName} submitted ${n} document${n === 1 ? '' : 's'}`, body: r.title, link: `/requests/${r.id}` });
     });
   }

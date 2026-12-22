@@ -8,7 +8,8 @@ types.setTypeParser(20, Number); // bigint counts and sizes stay well below 2^53
 types.setTypeParser(1700, Number); // numeric averages
 
 export type SqlValue = string | number | boolean | Date | null | undefined | string[] | number[] | Record<string, unknown> | unknown[];
-export interface TxState { client: PoolClient; depth: number }
+/** `afterCommit` collects work for after the outermost COMMIT; a savepoint that rolls back drops its own entries. */
+export interface TxState { client: PoolClient; depth: number; afterCommit: (() => Promise<void>)[] }
 
 const cache = new Map<string, string>();
 const camel = (key: string): string => {
