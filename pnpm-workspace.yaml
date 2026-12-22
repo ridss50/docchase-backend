@@ -1,0 +1,14 @@
+# docchase-backend is its own pnpm workspace: the project itself plus the shared packages in packages/.
+packages:
+  - packages/*
+allowBuilds:
+  sharp: true
+  argon2: true
+  '@swc/core': true
+  tesseract.js: false
+  unrs-resolver: true
+  esbuild: true
+  '@nestjs/core': false
+  '@parcel/watcher': false
+  '@scarf/scarf': false
+  core-js: false
