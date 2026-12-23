@@ -1,0 +1,212 @@
+# Calls the DocChase scheduler endpoint (POST /api/v1/internal/automation/run) so recurring requests, automatic
+# reminders and email retries run while the Render service has no always-on worker. See docs/automation.md.
+#
+# - Scheduled runs happen only when the repository variable AUTOMATION_SCHEDULE_ENABLED is exactly "true".
+# - Manual runs default to a dry run (reads only, sends nothing). A live manual run needs the confirmation text.
+# - The POST is sent once and never retried: a request that timed out may still have run on the server, and the
+#   next scheduled call safely continues from wherever that left off.
+# - Only aggregate counts reach the logs and the job summary; the secret is read from a header file, never printed.
+name: DocChase Automation Scheduler
+
+on:
+  schedule:
+    # Hourly at minute 7, off the hour to avoid GitHub's busiest minutes. GitHub may start scheduled runs late.
+    - cron: '37 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'dry-run: preview only, nothing is sent or changed. live: really run automation.'
+        type: choice
+        options: [dry-run, live]
+        default: dry-run
+      confirm:
+        description: 'For a live run, type exactly: RUN LIVE AUTOMATION'
+        type: string
+        required: false
+        default: ''
+
+# The job needs no GitHub API access at all.
+permissions: {}
+
+# One call at a time; a new run waits for the active one instead of cancelling it.
+concurrency:
+  group: docchase-automation-scheduler
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: Run automation
+    # main only, never on forks, and scheduled runs only when switched on.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      !github.event.repository.fork &&
+      (github.event_name == 'workflow_dispatch' || vars.AUTOMATION_SCHEDULE_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      API_BASE_URL: https://docchase-backend.onrender.com
+      EVENT_NAME: ${{ github.event_name }}
+      INPUT_MODE: ${{ inputs.mode }}
+      INPUT_CONFIRM: ${{ inputs.confirm }}
+    steps:
+      - name: Decide the mode
+        id: mode
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            mode="live"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            mode="${INPUT_MODE:-dry-run}"
+            if [ "$mode" != "dry-run" ] && [ "$mode" != "live" ]; then
+              echo "::error::Unknown mode. Choose dry-run or live."; exit 1
+            fi
+            if [ "$mode" = "live" ] && [ "$INPUT_CONFIRM" != "RUN LIVE AUTOMATION" ]; then
+              echo "::error::A live run needs the confirmation text RUN LIVE AUTOMATION. Nothing was called."; exit 1
+            fi
+          else
+            echo "::error::Unsupported trigger."; exit 1
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Mode: $mode"
+
+      - name: Call the scheduler
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
+          SCHEDULER_SECRET: ${{ secrets.AUTOMATION_SCHEDULER_SECRET }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${SCHEDULER_SECRET:-}" ]; then
+            echo "::error::The repository secret AUTOMATION_SCHEDULER_SECRET is missing. Nothing was called."; exit 1
+          fi
+          if ! printf '%s' "$API_BASE_URL" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
+            echo "::error::API_BASE_URL must be an https:// origin."; exit 1
+          fi
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          # The header lives in a private file so the secret never appears in a command line or in the log.
+          printf 'Authorization: Bearer %s\n' "$SCHEDULER_SECRET" > "$work/auth"
+          unset SCHEDULER_SECRET
+
+          # 1. Wake the service (Render Free sleeps when idle). A GET of an unknown API path is safe to repeat and
+          #    touches no data; any HTTP answer below 500 means the app is up.
+          awake=""
+          # Worst case about 3 minutes, leaving time for the call itself within the 5-minute job limit.
+          for attempt in 1 2 3 4; do
+            code="$(curl --proto '=https' --tlsv1.2 --silent --show-error --output /dev/null --write-out '%{http_code}' \
+              --connect-timeout 15 --max-time 40 "$API_BASE_URL/api/v1/" || true)"
+            if [ "${code:-000}" -ge 200 ] 2>/dev/null && [ "$code" -lt 500 ]; then awake="yes"; break; fi
+            echo "Waiting for the service to start (attempt $attempt, HTTP ${code:-000})"
+            sleep 5
+          done
+          if [ -z "$awake" ]; then
+            echo "::error::The service did not respond after about 3 minutes of tries. The scheduler was not called."
+            {
+              echo "## DocChase automation"
+              echo ""
+              echo "Not called: the service did not wake up. The next scheduled run will try again."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          # 2. Call the scheduler exactly once. TLS certificates are verified (no --insecure). No retries: after a
+          #    timeout the server may already have done the work.
+          if [ "$MODE" = "dry-run" ]; then body='{"dryRun":true}'; else body='{}'; fi
+          set +e
+          http_code="$(curl --proto '=https' --tlsv1.2 --silent --show-error --request POST \
+            --header @"$work/auth" --header 'Content-Type: application/json' --data "$body" \
+            --connect-timeout 30 --max-time 100 --output "$work/response.json" --write-out '%{http_code}' \
+            "$API_BASE_URL/api/v1/internal/automation/run")"
+          curl_exit=$?
+          set -e
+          [ -f "$work/response.json" ] || : > "$work/response.json"
+
+          # 3. Read the answer and report only safe aggregates.
+          HTTP_CODE="$http_code" CURL_EXIT="$curl_exit" RESPONSE_FILE="$work/response.json" node - <<'JS'
+          const fs = require('fs');
+          const code = Number(process.env.HTTP_CODE || 0);
+          const curlExit = Number(process.env.CURL_EXIT || 0);
+          const mode = process.env.MODE;
+          const scheduled = process.env.EVENT_NAME === 'schedule';
+          const out = [];
+          const md = (line = '') => out.push(line);
+          const annotate = (level, text) => console.log(`::${level}::${text}`);
+          const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+          const word = (v, re) => (typeof v === 'string' && re.test(v) ? v : null);
+          const finish = (exitCode) => {
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, out.join('\n') + '\n');
+            process.exit(exitCode);
+          };
+          let body = null;
+          try { body = JSON.parse(fs.readFileSync(process.env.RESPONSE_FILE, 'utf8') || 'null'); } catch { body = null; }
+          const errorCode = word(body?.error?.code, /^[A-Z_]{2,40}$/);
+
+          md('## DocChase automation');
+          md('');
+          md(`| | |`);
+          md(`|---|---|`);
+          md(`| Trigger | ${scheduled ? 'schedule' : 'manual'} |`);
+          md(`| Mode | ${mode} |`);
+          md(`| HTTP status | ${code || 'none'} |`);
+
+          if (curlExit === 28) {
+            annotate('error', 'The scheduler call timed out. The server may still have completed the run, so it was not retried; the next scheduled call continues safely. Check the last run in GET /api/v1/automation/status.');
+            md('| Result | **Timed out**, not retried (the run may have completed on the server) |');
+            finish(1);
+          }
+          if (curlExit !== 0 || !code) {
+            const tls = [35, 51, 58, 60, 77, 83, 90, 91].includes(curlExit);
+            annotate('error', tls ? `TLS verification failed (curl ${curlExit}). Nothing was sent.` : `The request failed (curl ${curlExit}). It was not retried.`);
+            md(`| Result | **${tls ? 'TLS error' : 'Connection error'}** (curl ${curlExit}), not retried |`);
+            finish(1);
+          }
+          if (code === 200 && body && typeof body === 'object') {
+            const status = word(body.status, /^(succeeded|partial|failed|skipped|dry_run)$/);
+            if (!status) { annotate('error', 'The scheduler answered 200 with an unexpected body.'); md('| Result | **Unexpected response** |'); finish(1); }
+            const r = body.recurring || {};
+            const m = body.reminders || {};
+            const emails = body.emails || {};
+            md(`| Run status | **${status}** |`);
+            md(`| Run id | ${word(body.runId, /^[0-9a-f-]{36}$/) ?? '—'} |`);
+            md(`| Duration | ${num(body.durationMs)} ms${body.timeLimitReached === true ? ' (time limit reached, the rest continues next run)' : ''} |`);
+            if (status === 'skipped') md('| Note | Another run was in progress; nothing was done |');
+            md('');
+            md('| Recurring requests | Count |');
+            md('|---|---|');
+            for (const k of ['due', 'created', 'failed', 'missed', 'deferred', 'errors', 'notReached']) md(`| ${k} | ${num(r[k])} |`);
+            md('');
+            md('| Reminders | Count |');
+            md('|---|---|');
+            for (const k of ['due', 'queued', 'escalated', 'skipped', 'deferred', 'failed', 'notReached']) md(`| ${k} | ${num(m[k])} |`);
+            const reasons = m.reasons && typeof m.reasons === 'object' ? Object.entries(m.reasons).filter(([k, v]) => /^[A-Za-z0-9 .,:'_-]{1,80}$/.test(k) && typeof v === 'number') : [];
+            if (reasons.length) {
+              md('');
+              md('| Skip reason | Count |');
+              md('|---|---|');
+              for (const [k, v] of reasons) md(`| ${k} | ${v} |`);
+            }
+            md('');
+            md(`Emails ${'waiting' in emails ? `waiting for a retry: ${num(emails.waiting)}` : `retried: ${num(emails.retried)}`}. Webhook events applied: ${num(body.webhookEventsApplied)}.`);
+            const failedSteps = Array.isArray(body.failedSteps) ? body.failedSteps.map((s) => word(s, /^[a-z]{1,30}$/)).filter(Boolean) : [];
+            if (failedSteps.length) md(`Failed steps: ${failedSteps.join(', ')} (details are in the Render log).`);
+            if (status === 'failed') { annotate('error', `The automation run failed${failedSteps.length ? ` (steps: ${failedSteps.join(', ')})` : ''}. See the Render log.`); finish(1); }
+            if (status === 'partial') annotate('warning', 'The automation run completed with some errors. See the Render log and GET /api/v1/automation/history.');
+            if (status === 'skipped') annotate('notice', 'Another automation run was in progress, so this call did nothing.');
+            if (status === 'dry_run') annotate('notice', 'Dry run: nothing was sent or changed.');
+            finish(0);
+          }
+          if (code === 503 && errorCode === 'AUTOMATION_DISABLED') {
+            md('| Result | Automation is turned off on the server (AUTOMATION_ENABLED=false); nothing ran |');
+            annotate(scheduled ? 'warning' : 'error', 'Automation is turned off on the server (AUTOMATION_ENABLED=false). Nothing ran.');
+            finish(scheduled ? 0 : 1);
+          }
+          const known = {
+            401: 'Unauthorized: AUTOMATION_SCHEDULER_SECRET in GitHub does not match the server.',
+            404: 'Not found: the scheduler endpoint is closed (no scheduler secret on the server) or the URL is wrong.',
+            429: 'Rate limited by the server. Not retried; the next scheduled call continues.',
+          };
+          const message = known[code] ?? (code >= 500 ? `Server error (HTTP ${code}${errorCode ? `, ${errorCode}` : ''}). Not retried; the next scheduled call continues safely.` : `Unexpected answer (HTTP ${code}${errorCode ? `, ${errorCode}` : ''}).`);
+          md(`| Result | **${message}** |`);
+          annotate('error', message);
+          finish(1);
+          JS

@@ -89,7 +89,7 @@ interface AutomationStatus {
 - `active: false`: show a banner.
   - `!server.enabled`: "Automatic reminders and recurring requests are not running on this server."
   - `!organization.enabled`: "Automation is off for your firm. [Turn on]", for members with `settings.manage`.
-- `server.lastRun` older than about 1 hour while `server.enabled`: "The scheduler has not run recently." Reminders then wait (§9).
+- `server.lastRun` older than about 2 hours while `server.enabled`: "The scheduler has not run recently." Reminders then wait (§9).
 - `attention.*` > 0: link to the history filtered by status.
 
 ---
@@ -409,5 +409,5 @@ Manual reminders work even when automation is off.
    Each row links to the request or schedule and its emails.
 6. **Schedule detail**: show runs with the new `missed` status and a Retry button for `failed` and `missed`.
 7. **Never** call `/internal/automation/run`, or store or display a scheduler secret.
-8. **Polling:** status and history change at most every scheduler interval (10–15 minutes). Refetch on focus; do not poll faster than once a minute.
+8. **Polling:** status and history change at most once per scheduler run (hourly by default). Refetch on focus; do not poll faster than once a minute.
 9. **Types:** copy the backend's updated `packages/types` (`OrganizationSettings`, `RecurrenceRun`) and `packages/validation` (`settingsSchema`) into the frontend's `packages/`.

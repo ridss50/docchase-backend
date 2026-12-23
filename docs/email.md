@@ -215,7 +215,7 @@ The history should show "accepted", then "delivered" once the webhook arrives.
 
 Automatic reminders, recurring requests and deadline notices run through **scheduled automation**, described in [automation.md](automation.md). In short:
 - Set `AUTOMATION_SCHEDULER_SECRET` and `AUTOMATION_ENABLED=true`.
-- Have an external scheduler call `POST /api/v1/internal/automation/run` with `Authorization: Bearer <secret>` every 10–15 minutes.
+- Have an external scheduler call `POST /api/v1/internal/automation/run` with `Authorization: Bearer <secret>` (hourly with the included GitHub Actions workflow).
 - Turn automation on per organization in Settings.
 
 Scheduled emails use exactly the delivery pipeline described here.

@@ -13,7 +13,7 @@ Render's free web service sleeps when idle, and the plan has no background worke
 
 ```
 external scheduler ──POST /api/v1/internal/automation/run──▶ API ──▶ AutomationService.run()
-   (every 10–15 min)   Authorization: Bearer <secret>                 1. recurring requests
+   (hourly, at :07)    Authorization: Bearer <secret>                 1. recurring requests
                                                                       2. reminders
                                                                       3. email retries
                                                                       4. webhook catch-up
@@ -199,9 +199,9 @@ They work alongside the existing email variables (`EMAIL_PROVIDER`, `EMAIL_DELIV
 
 ## External scheduler
 
-Any service that can send an HTTPS POST with a header on a schedule works: cron-job.org, EasyCron, a GitHub Actions `schedule`, Render Cron Jobs (paid), or a server's crontab.
+Any service that can send an HTTPS POST with a header on a schedule works: the included GitHub Actions workflow (below), cron-job.org, EasyCron, Render Cron Jobs (paid), or a server's crontab.
 
-- **Every 15 minutes** is a good default. Every 10 minutes gives more punctual reminders. More often than every 5 minutes is pointless.
+- **Hourly** is the default of the included workflow (minute 7, so a run follows the 9:00 send hour by a few minutes). Every 15 minutes gives more punctual reminders and more throughput; more often than every 5 minutes is pointless.
 - **Request:**
   ```
   POST https://docchase-backend.onrender.com/api/v1/internal/automation/run
@@ -215,21 +215,113 @@ Any service that can send an HTTPS POST with a header on a schedule works: cron-
 - **Retries:** if the scheduler retries a failed call, that is safe.
 - Never put the secret in the URL, and keep it out of logs and screenshots.
 
-GitHub Actions example (store the secret as a repository secret):
+The repository includes a ready-made GitHub Actions scheduler; see the next section.
 
-```yaml
-on:
-  schedule: [{ cron: '*/15 * * * *' }]
-jobs:
-  run:
-    runs-on: ubuntu-latest
-    steps:
-      - run: |
-          curl -fsS -m 90 -X POST https://docchase-backend.onrender.com/api/v1/internal/automation/run \
-            -H "Authorization: Bearer ${{ secrets.DOCCHASE_SCHEDULER_SECRET }}" -H "Content-Type: application/json" -d '{}'
-```
+## GitHub Actions scheduler
 
-GitHub may delay scheduled workflows by several minutes at busy times. That is fine here.
+`.github/workflows/automation-scheduler.yml` ("DocChase Automation Scheduler") calls the scheduler endpoint from GitHub. It needs no checkout, no dependencies and no GitHub API permissions: it is just `curl` and a short Node script on `ubuntu-latest`.
+
+### Configuration
+
+Under GitHub → the repository → **Settings → Secrets and variables → Actions**:
+
+| Kind | Name | Value |
+|---|---|---|
+| Secret | `AUTOMATION_SCHEDULER_SECRET` | Exactly the same value as `AUTOMATION_SCHEDULER_SECRET` on Render |
+| Variable | `AUTOMATION_SCHEDULE_ENABLED` | `false` (or not set) to keep scheduled runs off; `true` to turn them on |
+
+The backend URL is set in the workflow (`API_BASE_URL: https://docchase-backend.onrender.com`). Change it there if the service moves.
+
+### Behavior
+
+- **Triggers:**
+  - **Schedule:** cron `7 * * * *`, hourly at minute 7. The job runs only if `AUTOMATION_SCHEDULE_ENABLED` is exactly `true`; missing or any other value means the job is skipped, and skipped jobs use no runner minutes.
+  - **Manual:** "Run workflow", with a mode of `dry-run` (the default) or `live`. `live` needs the confirmation text `RUN LIVE AUTOMATION`; otherwise the workflow stops before calling anything.
+- **Restrictions:** the job runs only for `refs/heads/main` and never in forks.
+- **Concurrency:** one run at a time (`concurrency` group, `cancel-in-progress: false`). A new run waits for the active one, and is never cancelled mid-call. The backend's lease adds a second layer.
+- **Cold start:** the workflow first wakes the service with up to 4 safe `GET /api/v1/` requests (40 s each, 5 s apart). Any answer below 500 means the app is up.
+- **The call:** then exactly one `POST /api/v1/internal/automation/run`, with `{"dryRun": true}` for a dry run or `{}` for a live run.
+  - HTTPS only, certificates verified.
+  - 30 s to connect, 100 s in total.
+  - The job times out after 5 minutes.
+- **No blind retries.** The POST is never retried. After a timeout or a server error the server may already have done the work. The next scheduled run continues safely, because the backend only processes what is still due.
+- **Secret handling:** the secret goes into a private header file, never on a command line, and is never printed. GitHub masks it in logs as well.
+
+### Results
+
+| Server answer | Job result | Summary |
+|---|---|---|
+| 200 `succeeded` | ✅ | Counts for recurring requests, reminders, skip reasons, emails |
+| 200 `dry_run` | ✅ | Same counts; nothing was sent or changed |
+| 200 `skipped` (another run held the lease) | ✅ with a notice | "Another run was in progress" |
+| 200 `partial` | ✅ with a warning | Failed steps named; details in the Render log |
+| 200 `failed` | ❌ | Failed steps named |
+| 503 `AUTOMATION_DISABLED` | Scheduled: ✅ with a warning (the server kill switch is on). Manual live: ❌ | "Automation is turned off on the server" |
+| 401 | ❌ | The GitHub secret does not match Render |
+| 404 | ❌ | The endpoint is closed (no secret on Render) or the URL is wrong |
+| 429 | ❌ | Rate limited; not retried |
+| 5xx, or a Render gateway page | ❌ | Server error; not retried |
+| Timeout | ❌ | Not retried; the run may have completed on the server |
+| Service never woke up | ❌ | Nothing was sent |
+
+The job summary and logs contain only the run status and id, the duration, counts, skip reasons and failed step names. Never client or request ids, names, email addresses, links, tokens or raw response bodies.
+
+### Manual testing (safe)
+
+1. Add the secret, and leave `AUTOMATION_SCHEDULE_ENABLED` unset or `false`.
+2. **Actions → DocChase Automation Scheduler → Run workflow**, branch `main`, mode `dry-run`.
+3. Expected: a green run with status **dry_run** and the counts of what would happen now. This works even while `AUTOMATION_ENABLED=false` on Render, and changes nothing.
+4. If it fails:
+   - 401: the secrets differ. Paste the same value in both places.
+   - 404: `AUTOMATION_SCHEDULER_SECRET` is missing on Render.
+   - Never woke: Render is down.
+
+### Production activation
+
+1. Run a manual **dry-run** as above and review the counts and skip reasons.
+2. In DocChase (Settings), turn automation on for the organizations that should use it. Existing organizations start off.
+3. On Render, set `AUTOMATION_ENABLED=true`. Saving redeploys the service.
+4. Run the workflow manually in **live** mode with confirmation `RUN LIVE AUTOMATION`. Expect status `succeeded`. Check `GET /api/v1/automation/history` and the email history in the app.
+5. Set the repository variable `AUTOMATION_SCHEDULE_ENABLED` to `true`. Scheduled runs start at the next :07.
+
+### Monitoring
+
+- **Actions tab:** every scheduled run, with its job summary. Enable GitHub notifications for failed workflow runs (Settings → Notifications → Actions).
+- **In the app:** `GET /api/v1/automation/status` shows `server.lastRun` and the attention counts. A last run older than about 2 hours, while scheduling is on, means calls are not arriving.
+- **Render logs:** lines `Run … succeeded in … ms` from `Automation`. Failed steps and items are logged there with details.
+- **Warnings worth acting on:**
+  - repeated `partial` or `failed` runs;
+  - `timeLimitReached` on every run, meaning a backlog: consider a higher `AUTOMATION_BATCH_SIZE` or more frequent runs;
+  - 401 or 404 after a secret rotation.
+
+### Disabling and recovery
+
+| Goal | Action | Effect |
+|---|---|---|
+| Stop scheduled calls | Set `AUTOMATION_SCHEDULE_ENABLED=false` (or delete it) | Immediate; manual runs still possible |
+| Stop all automatic sending, from any caller | Set `AUTOMATION_ENABLED=false` on Render | Calls answer 503 (scheduled runs show a warning) |
+| Stop one firm | Turn automation off in its Settings | Its reminders and schedules wait |
+| Rotate the secret | Generate a new value; update Render first, then the GitHub secret | One or two runs may get 401 in between; harmless |
+
+**Recovery after an outage** needs no action. Re-enable, and the next run processes what is due. Anything older than the catch-up limits (36 hours for reminders, 7 days for recurring periods) is recorded as missed, never sent in bulk. Missed recurring periods can be created by hand from the schedule's runs.
+
+**After a failed or timed-out call:** check the next scheduled run, or the last run in `/automation/status`. Do not trigger several live runs in a row "to be sure": they are safe, but pointless.
+
+### Execution count and cost
+
+- **Runs per month:** 1 per hour × 24 × 30 = **720** scheduled runs a month (744 in a 31-day month), plus any manual runs.
+- **Duration:** a run usually takes well under a minute, up to about 3 minutes when Render is cold. GitHub bills each job rounded up to the minute.
+- **Public repository:** Actions minutes are free.
+- **Private repository:** expect roughly 750–1,000 billed minutes a month (more if Render is often cold). That fits within the GitHub Free plan's 2,000 included minutes, alongside other workflows that use less than the rest.
+  - A 30-minute schedule (`7,37 * * * *`) doubles this to about 1,440 runs a month.
+  - A 15-minute schedule (`7,22,37,52 * * * *`) gives about 2,880 runs a month, which exceeds the Free plan's minutes in a private repository.
+- **Paused schedule:** while scheduling is off, scheduled runs are skipped and use no minutes.
+
+### Limitations
+
+- GitHub starts scheduled workflows on a best-effort basis: delays of several minutes, and occasionally dropped runs, are normal at busy times. The backend's catch-up rules make this harmless.
+- In public repositories, GitHub disables scheduled workflows after 60 days without repository activity. Re-enable the workflow from the Actions tab if that happens.
+- Scheduled workflows always run from the default branch. This one runs only on `main`.
 
 ## Render deployment
 
@@ -292,8 +384,11 @@ It sends nothing, creates nothing, advances nothing and records no run. It does 
 
 ## Limitations and capacity
 
-- **Accuracy** depends on the scheduler interval plus Render's cold start: a 9:00 reminder goes out between 9:00 and about 9:16 with a 15-minute schedule.
-- **Throughput.** Each run handles up to `AUTOMATION_BATCH_SIZE` schedules and reminders within 25 s. At 25 per run and 96 runs a day, that is about 2,400 reminders a day. A backlog drains over several runs. Raise the batch size, the frequency or the concurrency only on a larger plan.
+- **Accuracy** depends on the scheduler interval plus Render's cold start. With the hourly schedule at :07, a reminder planned for 9:00 goes out at about 9:07–9:10, plus any delay in GitHub starting the run. A reminder planned between runs waits up to an hour.
+- **Throughput.** Each run handles up to `AUTOMATION_BATCH_SIZE` schedules and up to that many reminders, within `AUTOMATION_MAX_RUNTIME_MS` (25 s). Hourly, at 25 per run, that is about 600 reminders a day.
+  - Reminders cluster at each firm's send hour, so on a busy day some go out an hour or two later than planned. That is well within the 36-hour grace period, so none is lost.
+  - If the job summary often shows `timeLimitReached` or `notReached`, raise `AUTOMATION_BATCH_SIZE` (for example to 50), or schedule more often.
+  - The 25-second time limit, about 25–80 emails per run, is the real bound.
 - **Email sending** is sequential within a run, at roughly 0.3–1 s per email through Resend. Resend's default rate limit (a few requests per second) and plan quota apply. Rate-limit errors are retried later.
 - **Downtime.** An external scheduler outage longer than 36 hours turns reminders into "missed". Longer than 7 days turns recurring periods into "missed". Both are visible in history and recoverable by hand.
 - **Hosting.** Render Free (512 MB) is enough: a run uses a few database connections and little memory. A paid worker is not required. For guaranteed punctuality without cold starts, use an always-on instance or a paid plan.
