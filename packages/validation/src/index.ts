@@ -164,7 +164,10 @@ export const settingsSchema = z.object({
   emailSignature: z.string().trim().max(1000), portalWelcomeMessage: z.string().trim().max(1000), portalTokenTtlDays: z.coerce.number().int().min(1).max(180),
   defaultMaxFileSizeMb: z.coerce.number().int().min(1).max(MAX_FILE_SIZE_MB), reminderHour: z.coerce.number().int().min(0).max(23), excludeWeekends: z.boolean(),
   maxReminders: z.coerce.number().int().min(0).max(50), ocrEnabled: z.boolean(), retentionMonths: z.coerce.number().int().min(12).max(240).nullable(),
-}).partial();
+  automationEnabled: z.boolean(), quietHoursStart: z.coerce.number().int().min(0).max(23).nullable(), quietHoursEnd: z.coerce.number().int().min(0).max(23).nullable(),
+  overdueRepeatDays: z.coerce.number().int().min(1).max(30).nullable(),
+}).partial().refine((s) => (s.quietHoursStart === undefined) === (s.quietHoursEnd === undefined) && (s.quietHoursStart === null) === (s.quietHoursEnd === null), { message: 'Set both quiet hours, or clear both', path: ['quietHoursEnd'] })
+  .refine((s) => s.quietHoursStart === undefined || s.quietHoursStart === null || s.quietHoursStart !== s.quietHoursEnd, { message: 'Quiet hours must start and end at different hours', path: ['quietHoursEnd'] });
 export const reminderRulesSchema = z.object({ clientOffsets: reminderOffsets, escalationOffset: z.number().int().min(0).max(120).nullable() });
 export const onboardingSchema = z.object({ step: z.number().int().min(1).max(8), completed: z.boolean().optional() });
 export const preferencesSchema = z.object({

@@ -9,6 +9,10 @@ beforeAll(async () => { h = await Harness.start(); });
 afterAll(() => h.stop());
 const today = isoIn(0);
 const nextFirst = monthStart(addDays(monthStart(today), 32));
+const second = monthStart(addDays(nextFirst, 32));
+const third = monthStart(addDays(second, 32));
+// Recurring requests are generated once the organization's send hour (reminder hour, 9:00 by default) has passed locally.
+const SEND = 'T10:00:00Z';
 const schedule = async (b: Browser, clientIds: string[], extra: object = {}) => (await b.post('/recurring-requests', { name: 'Books', templateId: (await b.get('/request-templates?search=Monthly')).body.data[0].id, clientIds, frequency: 'monthly', generationDay: 1, dueRule: 'day_of_month', dueValue: 7, startDate: today === monthStart(today) ? addDays(today, 1) : today, timezone: 'UTC', ...extra }).expect(201)).body.id as string;
 const send = async (b: Browser, clientId: string, extra: object = {}): Promise<string> => (await b.post('/requests', { clientId, title: 'Books', dueDate: isoIn(5), sections: [{ name: 'S', items: items(2) }], send: true, ...extra }).expect(201)).body.id;
 const reminders = (id: string, status: string) => h.db.many<{ offsetDays: number; note: string }>(`SELECT offset_days, note FROM scheduled_reminders WHERE request_id = $1 AND status = $2 AND audience = 'client' ORDER BY scheduled_for`, [id, status]);
@@ -17,7 +21,7 @@ describe('recurring requests', () => {
   it('creates independent requests once, even with concurrent workers', async () => {
     const { b, org } = await h.owner(); const c1 = await h.client(b); const c2 = await h.client(b);
     const id = await schedule(b, [c1.id, c2.id]);
-    const service = h.app.get(RecurringService); const at = new Date(`${nextFirst}T01:00:00Z`);
+    const service = h.app.get(RecurringService); const at = new Date(`${nextFirst}${SEND}`);
     const results = await Promise.all([1, 2, 3, 4].map(() => service.processDue(at, org)));
     expect(results.reduce((n, r) => n + r.created, 0)).toBe(2);
     await service.processDue(at, org);
@@ -31,7 +35,7 @@ describe('recurring requests', () => {
     await h.deliver(org);
     expect(h.mailTo(c1.email)).toHaveLength(1);
   });
-  it('catches up on missed months, previews, pauses, skips and stops', async () => {
+  it('generates only the latest missed period after downtime, previews, pauses, skips and stops', async () => {
     const { b, org } = await h.owner(); const c = await h.client(b); const id = await schedule(b, [c.id]);
     const service = h.app.get(RecurringService);
     expect((await b.get(`/recurring-requests/${id}/preview`)).body).toHaveLength(5);
@@ -39,15 +43,16 @@ describe('recurring requests', () => {
     await b.post(`/recurring-requests/${id}/pause`).expect(204);
     expect((await service.processDue(new Date(`${addDays(nextFirst, 100)}T00:00:00Z`), org)).created).toBe(0);
     await b.post(`/recurring-requests/${id}/resume`).expect(204);
-    expect((await service.processDue(new Date(`${addDays(nextFirst, 70)}T00:00:00Z`), org)).created).toBe(2);
-    expect((await b.get(`/recurring-requests/${id}/runs`)).body.map((r: { status: string }) => r.status)).toEqual(['succeeded', 'succeeded', 'skipped']);
+    // Two periods fell due while nothing ran: the current one is generated, the earlier one is recorded as missed.
+    expect((await service.processDue(new Date(`${third}${SEND}`), org)).created).toBe(1);
+    expect((await b.get(`/recurring-requests/${id}/runs`)).body.map((r: { status: string }) => r.status)).toEqual(['succeeded', 'missed', 'skipped']);
     await b.post(`/recurring-requests/${id}/stop`).expect(204);
     await b.post(`/recurring-requests/${id}/resume`).expect(409);
   });
   it('records a failure and retries it', async () => {
     const { b, org } = await h.owner(); const c = await h.client(b); const id = await schedule(b, [c.id]);
     await h.db.exec('UPDATE client_contacts SET can_access_portal = false WHERE client_id = $1', [c.id]);
-    expect(await h.app.get(RecurringService).processDue(new Date(`${nextFirst}T01:00:00Z`), org)).toEqual({ created: 0, failed: 1 });
+    expect(await h.app.get(RecurringService).processDue(new Date(`${nextFirst}${SEND}`), org)).toEqual({ created: 0, failed: 1 });
     expect((await b.get('/requests')).body.meta.total).toBe(0);
     const run = (await b.get(`/recurring-requests/${id}/runs`)).body[0];
     expect(run).toMatchObject({ status: 'failed', error: 'This client has no contact with portal access' });
@@ -58,7 +63,9 @@ describe('recurring requests', () => {
     const { b, org } = await h.owner(); const c = await h.client(b); await schedule(b, [c.id], { timezone: 'Asia/Kolkata' });
     const service = h.app.get(RecurringService); const eve = addDays(nextFirst, -1);
     expect((await service.processDue(new Date(`${eve}T18:00:00Z`), org)).created).toBe(0);
-    expect((await service.processDue(new Date(`${eve}T19:00:00Z`), org)).created).toBe(1);
+    // 08:30 and 09:30 in Kolkata on the 1st: the send hour (9:00) decides, in the schedule's timezone.
+    expect((await service.processDue(new Date(`${nextFirst}T03:00:00Z`), org)).created).toBe(0);
+    expect((await service.processDue(new Date(`${nextFirst}T04:00:00Z`), org)).created).toBe(1);
   });
 });
 

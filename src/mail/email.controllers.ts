@@ -3,10 +3,7 @@ import { ApiExcludeController } from '@nestjs/swagger';
 import { Resend } from 'resend';
 import { Public, type AppRequest } from '../common/decorators';
 import { AppError } from '../common/errors';
-import { safeEqual } from '../common/utils/crypto';
 import { AppConfig } from '../config/app-config';
-import { DatabaseService } from '../database/database.service';
-import { SchedulerService } from '../jobs/scheduler.service';
 import { EmailEventsService } from './email-events.service';
 
 interface ResendEvent { type?: string; created_at?: string; data?: { email_id?: string; bounce?: { message?: string; type?: string; subType?: string }; failed?: { reason?: string }; suppressed?: { message?: string } } }
@@ -51,34 +48,5 @@ export class WebhooksController {
       ...(event.type === 'email.bounced' ? { permanent: !/^(transient|undetermined)$/i.test(d.bounce?.type ?? '') } : {}),
     });
     return { received: true, result };
-  }
-}
-
-/**
- * Optional: POST /api/v1/internal/scheduler/tick with "Authorization: Bearer <CRON_SECRET>". Lets an external scheduler
- * run what the worker would run on its schedule (reminders, recurring requests, email retries) when no worker is
- * deployed. Off (404) until CRON_SECRET is set. Overlapping calls do nothing.
- */
-@ApiExcludeController()
-@Controller('internal/scheduler')
-export class SchedulerController {
-  constructor(private readonly config: AppConfig, private readonly scheduler: SchedulerService, private readonly events: EmailEventsService, private readonly db: DatabaseService) {}
-
-  @Post('tick') @Public() @HttpCode(200)
-  async tick(@Headers('authorization') authorization: string | undefined): Promise<object> {
-    const secret = this.config.env.CRON_SECRET;
-    if (!secret) throw AppError.notFound('Route');
-    if (!safeEqual(authorization ?? '', `Bearer ${secret}`)) throw AppError.unauthorized('Invalid scheduler token');
-    const client = await this.db.pool.connect();
-    try {
-      const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock(727275) AS locked');
-      if (!rows[0]?.locked) return { skipped: 'another run is in progress' };
-      try {
-        const now = new Date();
-        const tick = await this.scheduler.tick(now);
-        const housekeeping = await this.scheduler.housekeeping(now);
-        return { ...tick, housekeeping, webhookEventsApplied: await this.events.applyWaiting() };
-      } finally { await client.query('SELECT pg_advisory_unlock(727275)'); }
-    } finally { client.release(); }
   }
 }

@@ -25,6 +25,8 @@
     "db:seed": "pnpm build && node dist/scripts/seed.js",
     "db:reset": "pnpm build && node dist/scripts/db-reset.js && node migrate.mjs up && node dist/scripts/seed.js",
     "jobs:simulate": "node dist/scripts/simulate.js",
+    "automation:dry-run": "pnpm build && node dist/scripts/automation.js --dry-run",
+    "automation:run": "pnpm build && node dist/scripts/automation.js --execute",
     "storage:migrate": "pnpm build && node dist/scripts/storage-migrate.js",
     "storage:restructure": "pnpm build && node dist/scripts/storage-restructure.js",
     "storage:smoke": "pnpm build && node dist/scripts/r2-smoke.js",

@@ -35,8 +35,15 @@ const schema = z.object({
   SMTP_HOST: z.enum(['localhost', '127.0.0.1', '::1'], { error: 'SMTP_HOST must be a loopback host (Mailpit)' }).default('localhost'),
   SMTP_PORT: z.coerce.number().int().default(1025),
   MAILPIT_URL: z.string().default('http://localhost:8025'),
-  // Optional: lets an external scheduler run reminders and email retries through POST /api/v1/internal/scheduler/tick.
+  // Scheduled automation (recurring requests, reminders, email retries), run by POST /api/v1/internal/automation/run.
+  // Off unless explicitly enabled; the endpoint also stays closed until a scheduler secret is set.
+  AUTOMATION_ENABLED: bool.default(false),
+  AUTOMATION_SCHEDULER_SECRET: optionalText,
+  /** Deprecated name of AUTOMATION_SCHEDULER_SECRET, still accepted. */
   CRON_SECRET: optionalText,
+  AUTOMATION_BATCH_SIZE: z.coerce.number().int().min(1).max(200).default(25),
+  AUTOMATION_CONCURRENCY: z.coerce.number().int().min(1).max(4).default(1),
+  AUTOMATION_MAX_RUNTIME_MS: z.coerce.number().int().min(5_000).max(120_000).default(25_000),
   // Where documents are kept. Unset means local in development and test; production must choose explicitly.
   STORAGE_PROVIDER: z.preprocess((v) => (v === '' ? undefined : v), z.enum(['local', 'r2'], { error: 'STORAGE_PROVIDER must be "local" or "r2"' }).optional()),
   STORAGE_DIR: z.string().default('./storage'),
@@ -88,7 +95,7 @@ function r2Problems(env: RawEnv): { variable: string; message: string }[] {
   return problems;
 }
 
-type EmailEnv = { NODE_ENV: string; EMAIL_PROVIDER?: string | undefined; RESEND_API_KEY?: string | undefined; RESEND_WEBHOOK_SECRET?: string | undefined; MAIL_FROM: string; WEB_URL: string; API_URL: string; CRON_SECRET?: string | undefined };
+type EmailEnv = { NODE_ENV: string; EMAIL_PROVIDER?: string | undefined; RESEND_API_KEY?: string | undefined; RESEND_WEBHOOK_SECRET?: string | undefined; MAIL_FROM: string; WEB_URL: string; API_URL: string; CRON_SECRET?: string | undefined; AUTOMATION_SCHEDULER_SECRET?: string | undefined };
 const isLocalHost = (url: string): boolean => { try { const h = new URL(url).hostname; return h === 'localhost' || h === '::1' || h === '[::1]' || h.startsWith('127.') || h.endsWith('.local'); } catch { return true; } };
 
 /** Email settings, checked without ever repeating a value: messages name the variable only, because they end up in logs. */
@@ -106,7 +113,7 @@ function emailProblems(env: EmailEnv): { variable: string; message: string }[] {
     if (/@(localhost|[^@]*\.local)$/i.test(env.MAIL_FROM)) add('MAIL_FROM', 'must be an address on the domain verified in Resend when EMAIL_PROVIDER=resend');
   }
   if (env.RESEND_WEBHOOK_SECRET && !/^whsec_[A-Za-z0-9+/=]{16,}$/.test(env.RESEND_WEBHOOK_SECRET)) add('RESEND_WEBHOOK_SECRET', 'is not a webhook signing secret (they start with whsec_)');
-  if (env.CRON_SECRET && env.CRON_SECRET.length < 32) add('CRON_SECRET', 'must be at least 32 characters');
+  for (const variable of ['AUTOMATION_SCHEDULER_SECRET', 'CRON_SECRET'] as const) if (env[variable] && env[variable].length < 32) add(variable, 'must be at least 32 characters');
   return problems;
 }
 
@@ -138,6 +145,8 @@ export class AppConfig {
   get storageRoot(): string { return path.resolve(PROJECT_DIR, this.env.STORAGE_DIR); }
   /** Uploads wait here, under random names, until they pass inspection. Always local, whatever STORAGE_PROVIDER is. */
   get temporaryDir(): string { return path.join(this.storageRoot, 'temporary'); }
+  /** The secret external schedulers must present, or null when the scheduler endpoint is closed. */
+  get schedulerSecret(): string | null { return this.env.AUTOMATION_SCHEDULER_SECRET ?? this.env.CRON_SECRET ?? null; }
   get devTools(): boolean { return this.env.ENABLE_DEV_TOOLS && this.env.NODE_ENV !== 'production'; }
   get isProduction(): boolean { return this.env.NODE_ENV === 'production'; }
 }

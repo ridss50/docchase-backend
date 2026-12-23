@@ -68,47 +68,59 @@ export class DeliveryService {
     private readonly storage: FileStorage, private readonly activity: ActivityService, private readonly notifications: NotificationsService, private readonly events: EmailEventsService,
   ) {}
 
-  /** Row lock plus status check: two processes can never deliver the same message at the same time, or twice. */
+  /** How long one attempt reserves a message. A message whose process died mid-send can be claimed again after this. */
+  private get leaseSeconds(): number { return Math.ceil(this.config.env.EMAIL_TIMEOUT_MS / 1000) + 60; }
+
+  /**
+   * One delivery attempt, in four steps so that no database transaction is open while the provider is called:
+   *   1. claim the message with a lease (one short statement: a concurrent attempt finds nothing to claim);
+   *   2. prepare links and content in a short transaction, committed before sending;
+   *   3. call the provider, with no transaction open;
+   *   4. record the result in a short transaction.
+   * If the process dies between 1 and 4, the lease expires and the message is claimed again; the retry carries the same
+   * idempotency key and the same link, so the provider does not send it twice (within its idempotency window).
+   */
   async deliver(outboxId: string): Promise<Outcome> {
-    let messageId: string | null = null;
-    const outcome = await this.tx.run(async (): Promise<Outcome> => {
-      const row = await this.db.one<OutboxRow>(`SELECT id, organization_id, type, payload, attempts, created_at FROM notification_outbox WHERE id = $1 AND status = 'pending' FOR UPDATE SKIP LOCKED`, [outboxId]);
-      if (!row) return 'ignored';
-      const reminderId = row.payload.kind === 'request' ? row.payload.reminderId : undefined;
-      const attempt = row.attempts + 1;
-      let prepared: Prepared | null = null;
-      let template = `${row.type}:default`;
-      try {
-        if (Date.now() - new Date(row.createdAt).getTime() > MAX_AGE_MS) throw new Skip('Not sent: it waited more than two days for delivery');
-        // Savepoints keep the transaction usable if a query fails. Links created while preparing are kept even if the
-        // provider then fails, so the next attempt sends the very same message.
-        const ready = await this.tx.run(async () => {
-          const p = await this.prepare(row);
-          if (await this.db.one('SELECT 1 AS x FROM email_suppressions WHERE email = lower($1)', [p.to.email])) throw new Skip('Not sent: this address bounced or reported an earlier email as spam', 'suppressed');
-          return { p, ...(await this.composeFor(row, p)) };
-        });
-        prepared = ready.p;
-        template = `${row.type}:${ready.custom ? 'custom' : 'default'}`;
-        const { content } = ready;
-        const result = await this.mailer.send(ready.p.to, content, { idempotencyKey: `docchase-email/${row.id}`, tags: { email_type: row.type, message: row.id } });
-        messageId = result.messageId;
-        // The stored copy never contains a usable link.
-        const body = ready.p.link ? content.body.replaceAll(ready.p.link, '[secure link]') : content.body;
-        const p = ready.p;
-        await this.tx.run(() => this.record(row, p, { status: 'accepted', subject: content.subject, body, template, attempt, provider: result.provider, messageId: result.messageId }));
-        await this.db.exec(`UPDATE notification_outbox SET status = 'sent', attempts = $2, last_error = NULL WHERE id = $1`, [row.id, attempt]);
-        if (reminderId) await this.db.exec(`UPDATE scheduled_reminders SET status = 'sent', processed_at = now() WHERE id = $1`, [reminderId]);
-        if (REMINDER_TYPES.has(row.type) && row.organizationId) {
-          await this.activity.log({ organizationId: row.organizationId, actor: SYSTEM, action: 'reminder.sent', entityType: 'request', entityId: p.requestId ?? null, clientId: p.clientId ?? null, requestId: p.requestId ?? null, summary: `Reminder sent to ${p.to.name}`, changes: { subject: content.subject } });
-        }
-        return 'sent';
-      } catch (error) {
-        return this.handleFailure(row, error, { prepared, template, attempt, reminderId });
+    const row = await this.db.one<OutboxRow>(
+      `UPDATE notification_outbox SET status = 'processing', attempts = attempts + 1, locked_until = now() + make_interval(secs => $2)
+       WHERE id = $1 AND (status = 'pending' OR (status = 'processing' AND locked_until < now()))
+       RETURNING id, organization_id, type, payload, attempts, created_at`, [outboxId, this.leaseSeconds]);
+    if (!row) return 'ignored';
+    const reminderId = row.payload.kind === 'request' ? row.payload.reminderId : undefined;
+    const attempt = row.attempts;
+    let prepared: Prepared | null = null;
+    let template = `${row.type}:default`;
+    const fail = (error: unknown): Promise<Outcome> => this.tx.run(() => this.handleFailure(row, error, { prepared, template, attempt, reminderId }));
+    let ready: { p: Prepared; content: MailContent; custom: boolean };
+    try {
+      if (Date.now() - new Date(row.createdAt).getTime() > MAX_AGE_MS) throw new Skip('Not sent: it waited more than two days for delivery');
+      // Links created here are kept even if the provider then fails, so the next attempt sends the very same message.
+      ready = await this.tx.run(async () => {
+        const p = await this.prepare(row);
+        if (await this.db.one('SELECT 1 AS x FROM email_suppressions WHERE email = lower($1)', [p.to.email])) throw new Skip('Not sent: this address bounced or reported an earlier email as spam', 'suppressed');
+        return { p, ...(await this.composeFor(row, p)) };
+      });
+    } catch (error) { return fail(error); }
+    prepared = ready.p;
+    template = `${row.type}:${ready.custom ? 'custom' : 'default'}`;
+    const { p, content } = ready;
+    let result: Awaited<ReturnType<MailerService['send']>>;
+    try {
+      result = await this.mailer.send(p.to, content, { idempotencyKey: `docchase-email/${row.id}`, tags: { email_type: row.type, message: row.id } });
+    } catch (error) { return fail(error); }
+    // The stored copy never contains a usable link.
+    const body = p.link ? content.body.replaceAll(p.link, '[secure link]') : content.body;
+    await this.tx.run(async () => {
+      await this.record(row, p, { status: 'accepted', subject: content.subject, body, template, attempt, provider: result.provider, messageId: result.messageId });
+      await this.db.exec(`UPDATE notification_outbox SET status = 'sent', attempts = $2, last_error = NULL, locked_until = NULL WHERE id = $1`, [row.id, attempt]);
+      if (reminderId) await this.db.exec(`UPDATE scheduled_reminders SET status = 'sent', processed_at = now() WHERE id = $1`, [reminderId]);
+      if (REMINDER_TYPES.has(row.type) && row.organizationId) {
+        await this.activity.log({ organizationId: row.organizationId, actor: SYSTEM, action: 'reminder.sent', entityType: 'request', entityId: p.requestId ?? null, clientId: p.clientId ?? null, requestId: p.requestId ?? null, summary: `Reminder sent to ${p.to.name}`, changes: { subject: content.subject } });
       }
     });
     // A provider webhook can arrive before this commit; anything that waited for the message id is applied now.
-    if (messageId) await this.events.applyWaiting().catch((e: Error) => this.logger.warn(`Could not apply waiting email events: ${e.message}`));
-    return outcome;
+    if (result.messageId) await this.events.applyWaiting().catch((e: Error) => this.logger.warn(`Could not apply waiting email events: ${e.message}`));
+    return 'sent';
   }
 
   private async handleFailure(row: OutboxRow, error: unknown, ctx: { prepared: Prepared | null; template: string; attempt: number; reminderId: string | undefined }): Promise<Outcome> {
@@ -117,7 +129,7 @@ export class DeliveryService {
     const subject = DEFAULT_EMAIL_TEMPLATES[row.type].subject.replace(/\{\{[^}]*\}\}/g, '').replace(/\s+/g, ' ').replace(/[:–-]\s*$/, '').trim();
     if (error instanceof Skip || (error instanceof EmailDeliveryError && error.kind === 'disabled')) {
       const status: LogStatus = error instanceof Skip ? error.status : 'cancelled';
-      await this.db.exec(`UPDATE notification_outbox SET status = 'skipped', attempts = $3, last_error = $2 WHERE id = $1`, [row.id, error.message, attempt]);
+      await this.db.exec(`UPDATE notification_outbox SET status = 'skipped', attempts = $3, last_error = $2, locked_until = NULL WHERE id = $1`, [row.id, error.message, attempt]);
       if (reminderId) await this.db.exec(`UPDATE scheduled_reminders SET status = 'skipped', note = $2, processed_at = now() WHERE id = $1 AND status <> 'sent'`, [reminderId, error.message]);
       // Skips that only mean "nothing to send any more" stay out of the history; refused and disabled deliveries are shown.
       if (target && (status === 'suppressed' || error instanceof EmailDeliveryError)) await this.record(row, target, { status, subject, body: '', template, attempt, provider: this.mailer.providerName, error: error.message });
@@ -127,8 +139,8 @@ export class DeliveryService {
     if (!(error instanceof EmailDeliveryError)) this.logger.error(`Email ${row.type} (${row.id}) failed unexpectedly: ${(error as Error).message}`);
     const final = e.kind === 'permanent' || attempt >= MAX_ATTEMPTS;
     this.logger.warn(`Email ${row.type} (${row.id}) attempt ${attempt} failed${final ? ' for good' : ''}: ${e.message}`);
-    const delaySeconds = Math.max(30 * 2 ** row.attempts, Math.ceil((e.retryAfterMs ?? 0) / 1000));
-    await this.db.exec(`UPDATE notification_outbox SET attempts = $2, last_error = $3, status = $4, next_attempt_at = now() + make_interval(secs => $5) WHERE id = $1`,
+    const delaySeconds = Math.max(30 * 2 ** (attempt - 1), Math.ceil((e.retryAfterMs ?? 0) / 1000));
+    await this.db.exec(`UPDATE notification_outbox SET attempts = $2, last_error = $3, status = $4, locked_until = NULL, next_attempt_at = now() + make_interval(secs => $5) WHERE id = $1`,
       [row.id, attempt, e.message.slice(0, 500), final ? 'failed' : 'pending', delaySeconds]);
     if (target) await this.record(row, target, { status: final ? 'failed' : 'pending', subject, body: '', template, attempt, provider: this.mailer.providerName, error: e.message });
     if (!final) return 'failed';
@@ -155,11 +167,23 @@ export class DeliveryService {
       [row.organizationId, row.id, row.type, r.template, p.to.email, p.to.name, r.subject.slice(0, 300), r.body, legacy, r.status, r.error?.slice(0, 500) ?? null, p.clientId ?? null, p.requestId ?? null, r.provider, r.messageId ?? null, r.attempt]);
   }
 
-  /** Picks up retries and anything whose immediate delivery or queue message was lost; optionally for one organization only. */
-  async deliverPending(limit = 100, organizationId?: string): Promise<number> {
-    const rows = await this.db.many<{ id: string }>(`SELECT id FROM notification_outbox WHERE status = 'pending' AND next_attempt_at <= now() AND ($2::uuid IS NULL OR organization_id = $2) ORDER BY next_attempt_at LIMIT $1`, [limit, organizationId ?? null]);
-    for (const row of rows) await this.deliver(row.id);
-    return rows.length;
+  /**
+   * Picks up due retries, messages whose immediate delivery or queue message was lost, and attempts abandoned by a crash
+   * (lease expired); optionally for one organization only.
+   */
+  async deliverPending(limit = 100, organizationId?: string, opts: { minAgeMs?: number; deadline?: number } = {}): Promise<number> {
+    // `minAgeMs`: leave messages never attempted to the immediate delivery that is probably still running for them.
+    const rows = await this.db.many<{ id: string }>(
+      `SELECT id FROM notification_outbox WHERE ((status = 'pending' AND next_attempt_at <= now()) OR (status = 'processing' AND locked_until < now())) AND ($2::uuid IS NULL OR organization_id = $2)
+         AND (attempts > 0 OR created_at <= now() - make_interval(secs => $3))
+       ORDER BY next_attempt_at LIMIT $1`, [limit, organizationId ?? null, Math.ceil((opts.minAgeMs ?? 0) / 1000)]);
+    let done = 0;
+    for (const row of rows) {
+      if (opts.deadline && Date.now() > opts.deadline) break;
+      await this.deliver(row.id);
+      done++;
+    }
+    return done;
   }
 
   async branding(organizationId: string | null): Promise<Branding> {

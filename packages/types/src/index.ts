@@ -14,6 +14,8 @@ export interface Organization {
 export interface OrganizationSettings {
   timezone: string; dateFormat: DateFormat; currency: string; financialYearStartMonth: number; emailSignature: string; portalWelcomeMessage: string; portalTokenTtlDays: number;
   defaultMaxFileSizeMb: number; reminderHour: number; excludeWeekends: boolean; maxReminders: number; ocrEnabled: boolean; retentionMonths: number | null;
+  /** Scheduled reminders and recurring requests for this organization (the server must also have automation enabled). */
+  automationEnabled: boolean; quietHoursStart: number | null; quietHoursEnd: number | null; overdueRepeatDays: number | null;
 }
 export interface Me {
   csrfToken: string;
@@ -78,7 +80,7 @@ export interface Recurring {
   id: string; name: string; templateId: string; templateName: string; assignedUserId: string | null; assignedUserName: string | null; frequency: Frequency; generationDay: number; periodRule: PeriodRule; dueRule: DueRule; dueValue: number;
   startDate: string; endDate: string | null; timezone: string; reminderOffsets: number[]; status: 'active' | 'paused' | 'stopped'; nextRunOn: string | null; clients: { id: string; name: string }[]; failedRuns: number; createdAt: string;
 }
-export interface RecurrenceRun { id: string; clientId: string; clientName: string; periodKey: string; scheduledFor: string; status: 'running' | 'succeeded' | 'failed' | 'skipped'; trigger: string; requestId: string | null; error: string | null; attempts: number; createdAt: string }
+export interface RecurrenceRun { id: string; clientId: string; clientName: string; periodKey: string; scheduledFor: string; status: 'running' | 'succeeded' | 'failed' | 'skipped' | 'missed'; trigger: string; requestId: string | null; error: string | null; attempts: number; createdAt: string }
 export interface ReminderRow {
   requestId: string; requestTitle: string; clientId: string; clientName: string; dueDate: string; status: RequestStatus; isOverdue: boolean; lastReminderAt: string | null; nextReminderAt: string | null; reminderCount: number; maxReminders: number;
   pendingDocuments: string[]; deliveryStatus: string | null; remindersPaused: boolean;

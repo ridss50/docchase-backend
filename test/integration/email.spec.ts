@@ -284,12 +284,14 @@ describe('without a provider or a scheduler', () => {
     expect(log.error).toMatch(/turned off/);
     expect((await off.db.get<{ status: string }>(`SELECT status FROM notification_outbox WHERE organization_id = $1 AND type = 'document_request'`, [org])).status).toBe('skipped');
   });
-  it('runs scheduled work only for a caller with the scheduler secret', async () => {
+  it('runs scheduled work only for a caller with the scheduler secret, and only when automation is on', async () => {
     await request(off.server).post('/api/v1/internal/scheduler/tick').set('Authorization', `Bearer ${CRON_SECRET}`).expect(404);
     await request(h.server).post('/api/v1/internal/scheduler/tick').expect(401);
     await request(h.server).post('/api/v1/internal/scheduler/tick').set('Authorization', 'Bearer wrong').expect(401);
-    const res = await request(h.server).post('/api/v1/internal/scheduler/tick').set('Authorization', `Bearer ${CRON_SECRET}`).expect(200);
+    // The old route still reaches the automation runner: closed while automation is off, but a dry run is allowed.
+    expect((await request(h.server).post('/api/v1/internal/scheduler/tick').set('Authorization', `Bearer ${CRON_SECRET}`).expect(503)).body.error.code).toBe('AUTOMATION_DISABLED');
+    const res = await request(h.server).post('/api/v1/internal/scheduler/tick').set('Authorization', `Bearer ${CRON_SECRET}`).send({ dryRun: true }).expect(200);
+    expect(res.body).toMatchObject({ status: 'dry_run', runId: null });
     expect(res.body).toHaveProperty('reminders');
-    expect(res.body).toHaveProperty('housekeeping');
   });
 });

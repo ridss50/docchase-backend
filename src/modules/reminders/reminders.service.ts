@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { OPEN_REQUEST_STATUSES, dateInTimezone, formatDate, planReminders, type RequestStatus } from '@docchase/shared';
 import type { Page, ReminderRow } from '@docchase/types';
 import type { requestListQuery } from '@docchase/validation';
@@ -12,15 +12,32 @@ import { OutboxService } from '../../mail/outbox.service';
 import { ActivityService } from '../audit-logs/activity.service';
 import { ClientAccess } from '../clients/client-access';
 import { NotificationsService } from '../notifications/notifications.service';
-import { CLAIM_DUE, DEADLINE_CANDIDATES, LOAD_PLAN, REMINDER_FROM, REMINDER_OPEN, REMINDER_SELECT } from './reminders.queries';
+import { hourInTimezone, inQuietHours, reminderSkipReason, resolveTimezone, withOverdueRepeats } from '../../jobs/automation-rules';
+import { mapLimit } from '../../jobs/map-limit';
+import { DEADLINE_CANDIDATES, DUE_REMINDERS, LOAD_DUE, LOAD_PLAN, REMINDER_FROM, REMINDER_OPEN, REMINDER_SELECT } from './reminders.queries';
 
 interface DueRow {
-  id: string; organizationId: string; requestId: string; audience: 'client' | 'accountant'; dueDate: string; status: RequestStatus; title: string; clientId: string; remindersPaused: boolean; archivedAt: Date | null;
-  maxReminders: number; assignedUserId: string | null; companyName: string; pendingCount: number; sentCount: number;
+  id: string; organizationId: string; requestId: string; audience: 'client' | 'accountant'; dueDate: string; scheduledFor: Date; status: RequestStatus; title: string; clientId: string; remindersPaused: boolean; archivedAt: Date | null;
+  maxReminders: number; assignedUserId: string | null; companyName: string; clientArchived: boolean; timezone: string; automationEnabled: boolean; quietHoursStart: number | null; quietHoursEnd: number | null;
+  pendingCount: number; sentCount: number; replaced: boolean;
+}
+/** What happened (or, in a dry run, would happen) to one due reminder. Ids only: no names or addresses. */
+export interface ReminderDecision {
+  reminderId: string; organizationId: string; requestId: string; audience: 'client' | 'accountant'; scheduledFor: string;
+  action: 'send' | 'escalate' | 'skip' | 'defer'; reason?: string; emailType?: 'upcoming_deadline' | 'overdue_reminder'; recipients?: number;
+}
+export interface ReminderSummary {
+  due: number; queued: number; escalated: number; skipped: number; deferred: number; failed: number;
+  /** Due reminders left for the next run because the time limit was reached. */
+  notReached: number;
+  reasons: Record<string, number>;
+  /** Filled in dry runs only. */
+  items: ReminderDecision[];
 }
 
 @Injectable()
 export class RemindersService {
+  private readonly logger = new Logger('Reminders');
   constructor(
     private readonly db: DatabaseService, private readonly tx: TransactionService, private readonly outbox: OutboxService, private readonly notifications: NotificationsService,
     private readonly activity: ActivityService, private readonly access: ClientAccess,
@@ -29,9 +46,10 @@ export class RemindersService {
   /** Rebuilds future reminders from the current deadline and settings. Already sent reminders are never repeated. */
   async reschedule(requestId: string, now = new Date()): Promise<void> {
     await this.cancel(requestId);
-    const r = await this.db.get<{ organizationId: string; status: RequestStatus; dueDate: string; reminderOffsets: number[]; escalationOffset: number | null; excludeWeekends: boolean; timezone: string; reminderHour: number }>(LOAD_PLAN, [requestId]);
+    const r = await this.db.get<{ organizationId: string; status: RequestStatus; dueDate: string; reminderOffsets: number[]; escalationOffset: number | null; excludeWeekends: boolean; maxReminders: number; timezone: string; reminderHour: number; overdueRepeatDays: number | null }>(LOAD_PLAN, [requestId]);
     if (!OPEN_REQUEST_STATUSES.includes(r.status)) return;
-    const plan = planReminders({ dueDate: r.dueDate, offsets: r.reminderOffsets, timezone: r.timezone, hour: r.reminderHour, excludeWeekends: r.excludeWeekends, escalationOffset: r.escalationOffset, now });
+    const offsets = withOverdueRepeats(r.reminderOffsets, r.overdueRepeatDays, r.maxReminders);
+    const plan = planReminders({ dueDate: r.dueDate, offsets, timezone: resolveTimezone(r.timezone), hour: r.reminderHour, excludeWeekends: r.excludeWeekends, escalationOffset: r.escalationOffset, now });
     if (!plan.length) return;
     await this.db.exec(
       `INSERT INTO scheduled_reminders (organization_id, request_id, audience, offset_days, due_date, scheduled_for)
@@ -43,33 +61,77 @@ export class RemindersService {
     await this.db.exec(`UPDATE scheduled_reminders SET status = 'cancelled', processed_at = now() WHERE request_id = $1 AND status = 'scheduled'`, [requestId]);
   }
 
-  /** Turns due reminders into outbox messages. If several piled up while the app was off, only the newest is sent. */
+  /** The old entry point (worker and development simulator): one pass with default limits. */
   async processDue(now: Date, organizationId: string | null = null): Promise<{ queued: number; skipped: number }> {
-    return this.tx.run(async () => {
-      const due = await this.db.many<DueRow>(CLAIM_DUE, [now, organizationId]);
-      const seen = new Set<string>();
-      let queued = 0;
-      const skip = (id: string, note: string): Promise<number> => this.db.exec(`UPDATE scheduled_reminders SET status = 'skipped', note = $2, processed_at = $3 WHERE id = $1`, [id, note, now]);
-      for (const r of due) {
-        const group = `${r.requestId}:${r.audience}`;
-        const reason = !OPEN_REQUEST_STATUSES.includes(r.status) ? `Request is ${r.status}` : r.archivedAt ? 'Request is archived' : r.remindersPaused ? 'Reminders are paused' : r.pendingCount === 0 ? 'Nothing is missing'
-          : seen.has(group) ? 'Replaced by a more recent reminder' : r.audience === 'client' && r.sentCount >= r.maxReminders ? 'Reminder limit reached' : null;
-        seen.add(group);
-        if (reason) { await skip(r.id, reason); continue; }
-        if (r.audience === 'accountant') {
+    const r = await this.runDue(now, { organizationId, limit: 500 });
+    return { queued: r.queued, skipped: r.skipped };
+  }
+
+  /**
+   * Handles due reminders one by one, each in its own short transaction, so one failure never stops the others. If
+   * several reminders of a request piled up (downtime), only the newest is sent; reminders more than 36 hours late are
+   * recorded as missed, never sent late. Emails are queued in the transaction and sent after it commits.
+   */
+  async runDue(now: Date, opts: { organizationId?: string | null; limit: number; concurrency?: number; deadline?: number; dryRun?: boolean }): Promise<ReminderSummary> {
+    const ids = (await this.db.many<{ id: string }>(DUE_REMINDERS, [now, opts.organizationId ?? null, opts.limit])).map((r) => r.id);
+    const summary: ReminderSummary = { due: ids.length, queued: 0, escalated: 0, skipped: 0, deferred: 0, failed: 0, notReached: 0, reasons: {}, items: [] };
+    await mapLimit(ids, opts.concurrency ?? 1, async (id) => {
+      if (opts.deadline && Date.now() > opts.deadline) { summary.notReached++; return; }
+      try {
+        const d = await this.processOne(id, now, !!opts.dryRun);
+        if (!d) return;
+        summary.items.push(d);
+        if (d.action === 'skip') { summary.skipped++; summary.reasons[d.reason!] = (summary.reasons[d.reason!] ?? 0) + 1; }
+        else if (d.action === 'defer') summary.deferred++;
+        else if (d.action === 'escalate') summary.escalated++;
+        else summary.queued++;
+      } catch (error) {
+        summary.failed++;
+        this.logger.error(`Reminder ${id} failed: ${(error as Error).message}`);
+      }
+    });
+    if (!opts.dryRun) summary.items = summary.items.slice(0, 0);
+    return summary;
+  }
+
+  /** Decides one reminder and, unless this is a dry run, acts on it. Returns null if another run holds it. */
+  private async processOne(id: string, now: Date, dryRun: boolean): Promise<ReminderDecision | null> {
+    const work = async (): Promise<ReminderDecision | null> => {
+      const r = await this.db.one<DueRow>(dryRun ? LOAD_DUE : `${LOAD_DUE} FOR UPDATE OF sr SKIP LOCKED`, [id, now]);
+      if (!r) return null;
+      const base = { reminderId: r.id, organizationId: r.organizationId, requestId: r.requestId, audience: r.audience, scheduledFor: new Date(r.scheduledFor).toISOString() };
+      const tz = resolveTimezone(r.timezone);
+      if (!r.automationEnabled) return { ...base, action: 'defer', reason: 'Automation is off for this organization' };
+      const reason = reminderSkipReason({
+        requestStatus: r.status, requestArchived: !!r.archivedAt, clientArchived: r.clientArchived, paused: r.remindersPaused, audience: r.audience, pendingCount: r.pendingCount,
+        sentCount: r.sentCount, maxReminders: r.maxReminders, scheduledFor: new Date(r.scheduledFor), now, replaced: r.replaced,
+      });
+      if (reason) {
+        if (!dryRun) await this.db.exec(`UPDATE scheduled_reminders SET status = 'skipped', note = $2, processed_at = $3 WHERE id = $1`, [r.id, reason, now]);
+        return { ...base, action: 'skip', reason };
+      }
+      if (inQuietHours(hourInTimezone(now, tz), r.quietHoursStart, r.quietHoursEnd)) return { ...base, action: 'defer', reason: 'Quiet hours' };
+      if (r.audience === 'accountant') {
+        if (!dryRun) {
           await this.notifications.notify({ organizationId: r.organizationId, userIds: [r.assignedUserId], type: 'reminder_escalation', title: `${r.companyName} still has ${r.pendingCount} missing document${r.pendingCount === 1 ? '' : 's'}`, body: `${r.title} was due ${formatDate(r.dueDate)}. Automatic reminders have not worked.`, link: `/requests/${r.requestId}`, dedupeKey: `escalation:${r.id}` });
           await this.db.exec(`UPDATE scheduled_reminders SET status = 'sent', pending_count = $2, processed_at = $3 WHERE id = $1`, [r.id, r.pendingCount, now]);
-          queued++;
-          continue;
         }
-        const { timezone } = await this.db.get<{ timezone: string }>('SELECT timezone FROM organization_settings WHERE organization_id = $1', [r.organizationId]);
-        const type = r.dueDate < dateInTimezone(now, timezone) ? 'overdue_reminder' : 'upcoming_deadline';
-        if (!(await this.outbox.enqueueForRequest(r.organizationId, r.requestId, type, `reminder:${r.id}`, { reminderId: r.id }))) { await skip(r.id, 'No contact with portal access'); continue; }
-        await this.db.exec(`UPDATE scheduled_reminders SET status = 'queued', pending_count = $2, processed_at = $3 WHERE id = $1`, [r.id, r.pendingCount, now]);
-        queued++;
+        return { ...base, action: 'escalate' };
       }
-      return { queued, skipped: due.length - queued };
-    });
+      const type = r.dueDate < dateInTimezone(now, tz) ? 'overdue_reminder' : 'upcoming_deadline';
+      if (dryRun) {
+        const { n } = await this.db.get<{ n: number }>(`SELECT count(*)::int AS n FROM request_recipients rr JOIN client_contacts cc ON cc.id = rr.contact_id WHERE rr.request_id = $1 AND cc.archived_at IS NULL AND cc.can_access_portal`, [r.requestId]);
+        return n ? { ...base, action: 'send', emailType: type, recipients: n } : { ...base, action: 'skip', reason: 'No contact with portal access' };
+      }
+      const recipients = await this.outbox.enqueueForRequest(r.organizationId, r.requestId, type, `reminder:${r.id}`, { reminderId: r.id });
+      if (!recipients) {
+        await this.db.exec(`UPDATE scheduled_reminders SET status = 'skipped', note = $2, processed_at = $3 WHERE id = $1`, [r.id, 'No contact with portal access', now]);
+        return { ...base, action: 'skip', reason: 'No contact with portal access' };
+      }
+      await this.db.exec(`UPDATE scheduled_reminders SET status = 'queued', pending_count = $2, processed_at = $3 WHERE id = $1`, [r.id, r.pendingCount, now]);
+      return { ...base, action: 'send', emailType: type, recipients };
+    };
+    return dryRun ? work() : this.tx.run(work);
   }
   async notifyDeadlines(now: Date, organizationId: string | null = null): Promise<number> {
     const rows = await this.db.many<{ id: string; organizationId: string; title: string; dueDate: string; assignedUserId: string | null; companyName: string; overdue: boolean }>(DEADLINE_CANDIDATES, [now, organizationId]);

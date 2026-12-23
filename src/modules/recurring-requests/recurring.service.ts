@@ -1,5 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { addDays, dateInTimezone, formatPeriod, nextRunOn, occurrenceFor, upcomingOccurrences, type Occurrence, type RecurrenceRule } from '@docchase/shared';
+import { catchUpPlan, hourInTimezone, inQuietHours, resolveTimezone } from '../../jobs/automation-rules';
+import { mapLimit } from '../../jobs/map-limit';
 import type { Page, RecurrenceRun, Recurring } from '@docchase/types';
 import { requestUpdateSchema, type listQuery, type recurringSchema } from '@docchase/validation';
 import type { z } from 'zod';
@@ -17,9 +19,17 @@ import { TemplatesService } from '../templates/templates.service';
 type Row = RecurrenceRule & { id: string; organizationId: string; name: string; templateId: string; assignedUserId: string | null; timezone: string; reminderOffsets: number[]; status: string; nextRunOn: string | null };
 type Input = z.output<typeof recurringSchema>;
 type Trigger = 'schedule' | 'manual' | 'retry';
-/** Missed occurrences are caught up after downtime, up to this many per pass; the next tick continues. */
-const MAX_CATCH_UP = 24;
+type Locked = Row & { orgTimezone: string; sendHour: number; quietHoursStart: number | null; quietHoursEnd: number | null; automationEnabled: boolean };
+/** What one schedule did (or, in a dry run, would do) in one run. Ids and periods only: no names. */
+export interface RecurringDecision {
+  scheduleId: string; organizationId: string; action: 'generate' | 'missed' | 'defer' | 'none';
+  /** Period keys ("2026-12-01_2026-12-31") generated now, or recorded as missed. */
+  generated: string[]; missed: string[]; clients: number; created: number; failed: number; reason?: string;
+}
+export interface RecurringSummary { due: number; created: number; failed: number; missed: number; deferred: number; errors: number; notReached: number; items: RecurringDecision[] }
 const COLUMNS = 'rr.id, rr.organization_id, rr.name, rr.template_id, rr.assigned_user_id, rr.frequency, rr.generation_day, rr.period_rule, rr.due_rule, rr.due_value, rr.start_date, rr.end_date, rr.timezone, rr.reminder_offsets, rr.status, rr.next_run_on';
+const LOCKED = `SELECT ${COLUMNS}, s.timezone AS org_timezone, s.reminder_hour AS send_hour, s.quiet_hours_start, s.quiet_hours_end, s.automation_enabled
+  FROM recurring_requests rr JOIN organization_settings s ON s.organization_id = rr.organization_id WHERE rr.id = $1 AND rr.status = 'active'`;
 
 @Injectable()
 export class RecurringService {
@@ -107,18 +117,105 @@ export class RecurringService {
   private async advance(r: Row, ranOn: string): Promise<void> {
     await this.db.exec('UPDATE recurring_requests SET next_run_on = $2 WHERE id = $1', [r.id, nextRunOn(r, addDays(ranOn, 1))]);
   }
-  /** Generates everything due up to `now`, in each schedule's own timezone. */
+  /** The old entry point (worker and development simulator): one pass with default limits. */
   async processDue(now: Date, organizationId: string | null = null, onlyId: string | null = null): Promise<{ created: number; failed: number }> {
-    const due = await this.db.many<{ id: string }>(`SELECT id FROM recurring_requests WHERE status = 'active' AND next_run_on <= ($1::timestamptz AT TIME ZONE timezone)::date AND ($2::uuid IS NULL OR organization_id = $2) AND ($3::uuid IS NULL OR id = $3) ORDER BY next_run_on`, [now, organizationId, onlyId]);
-    const total = { created: 0, failed: 0 };
-    for (const { id } of due) {
-      for (let i = 0; i < MAX_CATCH_UP; i++) {
-        const result = await this.runOccurrence(id, now, 'schedule', SYSTEM);
-        if (!result) break;
-        total.created += result.created; total.failed += result.failed;
+    const r = await this.runDue(now, { organizationId, onlyId, limit: 500 });
+    return { created: r.created, failed: r.failed };
+  }
+
+  /**
+   * Handles schedules that are due, each in its own transaction, so one failing schedule never stops the others.
+   * Policy for downtime: only the most recent due occurrence is generated, if it is at most 7 days old; earlier ones are
+   * recorded as "missed" and never generated or emailed late (see catchUpPlan).
+   */
+  async runDue(now: Date, opts: { organizationId?: string | null; onlyId?: string | null; limit: number; concurrency?: number; deadline?: number; dryRun?: boolean }): Promise<RecurringSummary> {
+    const due = await this.db.many<{ id: string }>(
+      `SELECT rr.id FROM recurring_requests rr JOIN organization_settings s ON s.organization_id = rr.organization_id
+       WHERE rr.status = 'active' AND s.automation_enabled AND rr.next_run_on <= ($1::timestamptz AT TIME ZONE rr.timezone)::date
+         AND ($2::uuid IS NULL OR rr.organization_id = $2) AND ($3::uuid IS NULL OR rr.id = $3) ORDER BY rr.next_run_on LIMIT $4`, [now, opts.organizationId ?? null, opts.onlyId ?? null, opts.limit]);
+    const summary: RecurringSummary = { due: due.length, created: 0, failed: 0, missed: 0, deferred: 0, errors: 0, notReached: 0, items: [] };
+    await mapLimit(due, opts.concurrency ?? 1, async ({ id }) => {
+      if (opts.deadline && Date.now() > opts.deadline) { summary.notReached++; return; }
+      try {
+        const d = opts.dryRun ? await this.evaluate(id, now) : await this.runScheduled(id, now);
+        if (!d) return;
+        summary.created += d.created; summary.failed += d.failed; summary.missed += d.missed.length * d.clients;
+        if (d.action === 'defer') summary.deferred++;
+        if (opts.dryRun) summary.items.push(d);
+      } catch (error) {
+        summary.errors++;
+        this.logger.error(`Schedule ${id} failed: ${(error as Error).message}`);
       }
-    }
-    return total;
+    });
+    return summary;
+  }
+
+  /** The decision for a locked or read schedule row, without acting on it. */
+  private decide(r: Locked, now: Date): { plan: ReturnType<typeof catchUpPlan>; quiet: boolean } | null {
+    if (!r.nextRunOn || !r.automationEnabled) return null;
+    const tz = resolveTimezone(r.timezone, r.orgTimezone);
+    const hour = hourInTimezone(now, tz);
+    const plan = catchUpPlan(r, r.nextRunOn, dateInTimezone(now, tz), hour, r.sendHour);
+    if (!plan.generate && !plan.missed.length) return null;
+    return { plan, quiet: inQuietHours(hour, r.quietHoursStart, r.quietHoursEnd) };
+  }
+  private async activeClients(id: string): Promise<string[]> {
+    return (await this.db.many<{ clientId: string }>(`SELECT rc.client_id FROM recurring_request_clients rc JOIN clients c ON c.id = rc.client_id WHERE rc.recurring_request_id = $1 AND c.status <> 'archived'`, [id])).map((c) => c.clientId);
+  }
+  /** Dry run: what runScheduled would do, without locking or writing anything. */
+  private async evaluate(id: string, now: Date): Promise<RecurringDecision | null> {
+    const r = await this.db.one<Locked>(LOCKED, [id]);
+    const d = r ? this.decide(r, now) : null;
+    if (!r || !d) return null;
+    const clients = (await this.activeClients(id)).length;
+    const template = await this.db.one<{ archived: boolean }>('SELECT archived_at IS NOT NULL AS archived FROM request_templates WHERE id = $1', [r.templateId]);
+    const generate = d.plan.generate && !d.quiet ? [d.plan.generate.periodKey] : [];
+    return {
+      scheduleId: r.id, organizationId: r.organizationId, action: generate.length ? 'generate' : d.plan.missed.length ? 'missed' : 'defer', generated: generate, missed: d.plan.missed.map((o) => o.periodKey), clients,
+      created: generate.length && !template?.archived ? clients : 0, failed: generate.length && template?.archived ? clients : 0,
+      ...(d.quiet && d.plan.generate ? { reason: 'Quiet hours' } : template?.archived ? { reason: 'The template is archived' } : {}),
+    } as RecurringDecision & { missed: string[] };
+  }
+
+  /** One scheduled run of one schedule: records missed periods, generates the current one, and advances the schedule. */
+  private runScheduled(id: string, now: Date): Promise<(RecurringDecision & { missed: string[] }) | null> {
+    return this.tx.run(async () => {
+      const r = await this.db.one<Locked>(`${LOCKED} FOR UPDATE OF rr SKIP LOCKED`, [id]);
+      const d = r ? this.decide(r, now) : null;
+      if (!r || !d) return null;
+      const clients = await this.activeClients(id);
+      const { plan, quiet } = d;
+      const reason = plan.generate ? 'Not generated: a later period was already due when automation ran' : 'Missed: automation was not running when it was due';
+      for (const o of plan.missed) {
+        await this.db.exec(
+          `INSERT INTO recurrence_runs (organization_id, recurring_request_id, client_id, period_key, scheduled_for, status, trigger, error)
+           SELECT $1, $2, x, $3, $4, 'missed', 'schedule', $5 FROM unnest($6::uuid[]) x ON CONFLICT DO NOTHING`, [r.organizationId, r.id, o.periodKey, o.runOn, reason, clients]);
+      }
+      if (plan.missed.length) {
+        const last = plan.missed[plan.missed.length - 1]!;
+        await this.notifications.notify({ organizationId: r.organizationId, userIds: [r.assignedUserId], type: 'recurring_generated', title: `${r.name}: ${plan.missed.length} period${plan.missed.length === 1 ? '' : 's'} not generated`, body: `${formatPeriod(last.periodStart, last.periodEnd)} and earlier fell due while automation was not running. Open the schedule to create them by hand if needed.`, link: `/recurring?open=${r.id}`, dedupeKey: `recurring-missed:${r.id}:${last.periodKey}` });
+      }
+      const base = { scheduleId: r.id, organizationId: r.organizationId, missed: plan.missed.map((o) => o.periodKey), clients: clients.length };
+      // Quiet hours: record what was missed, and keep the current period for the first run after the quiet window.
+      if (plan.generate && quiet) {
+        await this.db.exec('UPDATE recurring_requests SET next_run_on = $2 WHERE id = $1', [r.id, plan.generate.runOn]);
+        return { ...base, action: 'defer', generated: [], created: 0, failed: 0, reason: 'Quiet hours' };
+      }
+      const result = { created: 0, failed: 0 };
+      if (plan.generate) {
+        for (const clientId of clients) {
+          const outcome = await this.generate(r, clientId, plan.generate, 'schedule', SYSTEM);
+          if (outcome === 'created') result.created++; else if (outcome === 'failed') result.failed++;
+        }
+        await this.announce(r, plan.generate, result);
+      }
+      await this.db.exec('UPDATE recurring_requests SET next_run_on = $2 WHERE id = $1', [r.id, plan.nextRunOn]);
+      return { ...base, action: plan.generate ? 'generate' : 'missed', generated: plan.generate ? [plan.generate.periodKey] : [], ...result };
+    });
+  }
+  private async announce(r: Row, o: Occurrence, result: { created: number; failed: number }): Promise<void> {
+    if (result.failed) await this.notifications.notify({ organizationId: r.organizationId, type: 'recurring_generated', title: `${r.name}: ${result.failed} request${result.failed === 1 ? '' : 's'} failed`, body: 'Open the schedule to see the reason and retry.', link: `/recurring?open=${r.id}` });
+    if (result.created) await this.notifications.notify({ organizationId: r.organizationId, userIds: [r.assignedUserId], type: 'recurring_generated', title: `${r.name}: ${result.created} request${result.created === 1 ? '' : 's'} created`, body: formatPeriod(o.periodStart, o.periodEnd), link: `/recurring?open=${r.id}`, dedupeKey: `recurring:${r.id}:${o.periodKey}` });
   }
   /** `now = null` runs the next occurrence immediately, whatever its date. */
   private runOccurrence(id: string, now: Date | null, trigger: Trigger, actor: Actor): Promise<{ created: number; failed: number } | null> {
@@ -142,12 +239,14 @@ export class RecurringService {
   private async generate(r: Row, clientId: string, o: Occurrence, trigger: Trigger, actor: Actor): Promise<'created' | 'failed' | 'exists'> {
     const run = await this.db.one<{ id: string }>(
       `INSERT INTO recurrence_runs (organization_id, recurring_request_id, client_id, period_key, scheduled_for, status, trigger) VALUES ($1, $2, $3, $4, $5, 'running', $6)
-       ON CONFLICT (recurring_request_id, client_id, period_key) DO UPDATE SET status = 'running', attempts = recurrence_runs.attempts + 1, trigger = EXCLUDED.trigger WHERE recurrence_runs.status = 'failed' RETURNING id`,
+       ON CONFLICT (recurring_request_id, client_id, period_key) DO UPDATE SET status = 'running', attempts = recurrence_runs.attempts + 1, trigger = EXCLUDED.trigger WHERE recurrence_runs.status IN ('failed', 'missed') RETURNING id`,
       [r.organizationId, r.id, clientId, o.periodKey, o.runOn, trigger]);
     if (!run) return 'exists';
     try {
       const request = await this.tx.run(async () => {
         const t = await this.templates.get(r.organizationId, r.templateId);
+        // An archived template means the firm stopped using it: fail visibly instead of sending outdated checklists.
+        if (t.archivedAt) throw AppError.conflict('The template of this schedule is archived. Choose another template.');
         const s = await this.db.get<{ excludeWeekends: boolean; maxReminders: number; escalationOffset: number | null }>(`SELECT s.exclude_weekends, s.max_reminders, (SELECT min(offset_days) FROM reminder_rules rl WHERE rl.organization_id = s.organization_id AND rl.audience = 'accountant' AND rl.is_active) AS escalation_offset FROM organization_settings s WHERE s.organization_id = $1`, [r.organizationId]);
         const core = requestUpdateSchema.parse({ ...s, title: `${formatPeriod(o.periodStart, o.periodEnd)} ${t.name}`, assignedUserId: r.assignedUserId, templateId: t.id, description: t.description, instructions: t.instructions, periodStart: o.periodStart, periodEnd: o.periodEnd, dueDate: o.dueDate, reminderOffsets: r.reminderOffsets, sections: t.sections });
         return this.requests.createInternal({ organizationId: r.organizationId, clientId, core, send: true, actor, recurringRequestId: r.id });
@@ -169,7 +268,8 @@ export class RecurringService {
   async retryRun(ctx: AuthContext, id: string, runId: string): Promise<{ outcome: string }> {
     await this.get(ctx, id);
     return this.tx.run(async () => {
-      const run = await this.db.one<{ clientId: string; scheduledFor: string; periodKey: string }>(`SELECT client_id, scheduled_for, period_key FROM recurrence_runs WHERE id = $1 AND recurring_request_id = $2 AND status = 'failed'`, [runId, id]);
+      const run = await this.db.one<{ clientId: string; scheduledFor: string; periodKey: string }>(`SELECT client_id, scheduled_for, period_key FROM recurrence_runs WHERE id = $1 AND recurring_request_id = $2 AND status IN ('failed', 'missed')`, [runId, id]);
+      // Failed and missed periods can be created deliberately by staff; nothing else retries a missed period.
       if (!run) throw AppError.notFound('Failed run');
       await this.access.assertClient(ctx, run.clientId);
       const r = await this.db.get<Row>(`SELECT ${COLUMNS} FROM recurring_requests rr WHERE rr.id = $1 FOR UPDATE`, [id]);

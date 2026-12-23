@@ -70,7 +70,7 @@ These work without a worker:
 
 Retries are attempted again whenever the API sends the next email of the same organization. Account emails (password reset, verification) and quiet organizations are retried only by a scheduler run, the worker, or "Send again". Messages can sit as "pending" until then.
 
-These need something that runs on a schedule, either the worker (`pnpm start` runs it) or an external scheduler calling `POST /api/v1/internal/scheduler/tick` (see "Scheduled reminders"):
+These need something that runs on a schedule, either the worker (`pnpm start` runs it) or an external scheduler calling `POST /api/v1/internal/automation/run` (see [automation.md](automation.md)):
 - automatic reminders
 - recurring requests
 - deadline notifications
@@ -148,7 +148,7 @@ Under Render → the backend service → **Environment**:
 | `API_URL` | `https://docchase-backend.onrender.com` |
 | `EMAIL_DELIVERY` | `immediate` (default) |
 | `RESEND_WEBHOOK_SECRET` | see step 6 (optional at first) |
-| `CRON_SECRET` | only for scheduled reminders, see below |
+| `AUTOMATION_ENABLED`, `AUTOMATION_SCHEDULER_SECRET` | only for scheduled automation, see [automation.md](automation.md) |
 
 Keep `SMTP_HOST` unset or `localhost`. It is only used by Mailpit, and Resend needs no SMTP server.
 
@@ -211,22 +211,14 @@ The history should show "accepted", then "delivered" once the webhook arrives.
 | Stays "accepted", never "delivered" | Resend dashboard | Webhooks not configured, or the secret is wrong (Render logs show "Rejected a Resend webhook") |
 | Emails in spam | Resend domain page | Check DKIM and SPF are verified, add DMARC, keep tracking off |
 
-## Scheduled reminders (later)
+## Scheduled reminders and recurring requests
 
-Automatic reminders, recurring requests and deadline notifications run on a schedule. Render's free web service sleeps when idle and has no always-on worker, so **they do not run there today**. Two ways to enable them:
+Automatic reminders, recurring requests and deadline notices run through **scheduled automation**, described in [automation.md](automation.md). In short:
+- Set `AUTOMATION_SCHEDULER_SECRET` and `AUTOMATION_ENABLED=true`.
+- Have an external scheduler call `POST /api/v1/internal/automation/run` with `Authorization: Bearer <secret>` every 10–15 minutes.
+- Turn automation on per organization in Settings.
 
-1. **A worker.** Run `node dist/worker.js` as a background worker (a paid Render plan) and set `EMAIL_DELIVERY=worker` or keep `immediate`. Both are safe together.
-2. **An external scheduler**, with no extra hosting:
-   - Set `CRON_SECRET` to a random string of 32+ characters.
-   - Have a scheduler (for example cron-job.org, or a GitHub Actions `schedule`) call this every 10–15 minutes:
-     ```
-     curl -X POST https://docchase-backend.onrender.com/api/v1/internal/scheduler/tick -H "Authorization: Bearer <CRON_SECRET>"
-     ```
-   - Each call wakes the service (the first call after sleep can take a minute), runs due reminders, recurring requests and email retries once, and returns a summary. Overlapping calls do nothing.
-
-   This has not been verified against a sleeping Render service. Check the reminder history after enabling it.
-
-Reminder schedules come from each organization's reminder settings and each request's reminder offsets, in the organization's timezone. Reminders go only to contacts with portal access, only while required documents are missing, and never for completed, cancelled, archived or paused requests. Every reminder is recorded in its history.
+Scheduled emails use exactly the delivery pipeline described here.
 
 ## Disabling email safely
 

@@ -36,7 +36,11 @@ export const dateInTimezone = (at: Date, tz: string): IsoDate => {
   const p = zonedParts(at, tz);
   return `${p.year}-${p.month}-${p.day}`;
 };
-/** Converts a wall-clock hour on a calendar date in `tz` to the matching UTC instant (DST aware). */
+/**
+ * Converts a wall-clock hour on a calendar date in `tz` to the matching UTC instant (DST aware). An hour that does not
+ * exist that day (skipped by a daylight-saving change) becomes the first valid time after the gap; an hour that occurs
+ * twice (clocks going back) is the earlier one.
+ */
 export const zonedToUtc = (d: IsoDate, hour: number, tz: string): Date => {
   const wall = Date.parse(`${d}T${String(hour).padStart(2, '0')}:00:00Z`);
   const offsetAt = (ms: number): number => {
@@ -45,6 +49,9 @@ export const zonedToUtc = (d: IsoDate, hour: number, tz: string): Date => {
   };
   let utc = wall - offsetAt(wall);
   utc = wall - offsetAt(utc);
+  // In a skipped hour the result lands just before or just after the gap; only "before" needs moving forward.
+  const behind = (hour - Number(zonedParts(new Date(utc), tz).hour) + 24) % 24;
+  if (behind > 0 && behind <= 12) utc += behind * 3_600_000;
   return new Date(utc);
 };
 export const isValidTimezone = (tz: string): boolean => {

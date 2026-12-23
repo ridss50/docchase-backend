@@ -62,6 +62,7 @@ Development only. Every account uses the password `Demo-2026-local`.
 | `pnpm db:reset` | **Deletes everything** in `DATABASE_URL`, migrates and seeds. Refuses any database not named `docchase_dev`, `docchase_test` or `docchase_e2e` |
 | `pnpm jobs:simulate 2027-01-01` | Runs the scheduled jobs of all organizations as if it were that date |
 | `pnpm storage:smoke` | Optional check of the real Cloudflare R2 bucket with harmless test objects |
+| `pnpm automation:dry-run` | What scheduled automation would do now (reads only). `pnpm automation:run` runs it once (needs `AUTOMATION_ENABLED=true`). See [docs/automation.md](docs/automation.md) |
 | `pnpm email:smoke` | Optional check of the email provider: `EMAIL_SMOKE_TO=you@example.com pnpm email:smoke --send`. See [docs/email.md](docs/email.md) |
 | `pnpm storage:migrate` | Dry run of moving existing local documents to R2; add `--execute` to do it. See [docs/storage.md](docs/storage.md) |
 | `pnpm storage:restructure` | Dry run of moving documents stored in an earlier layout to the accounting-period folders; add `--execute`. See [docs/storage.md](docs/storage.md) |
@@ -93,6 +94,6 @@ All settings are in `.env`, and `.env.example` explains each one. If you change 
 
 ## Documentation
 
-[Architecture](docs/architecture.md), [Database](docs/database.md), [Workflows and formulas](docs/workflows.md), [API](docs/api.md), [Document storage](docs/storage.md), [Email](docs/email.md), [Progress and limitations](docs/PROGRESS.md)
+[Architecture](docs/architecture.md), [Database](docs/database.md), [Workflows and formulas](docs/workflows.md), [API](docs/api.md), [Document storage](docs/storage.md), [Email](docs/email.md), [Automation](docs/automation.md), [Progress and limitations](docs/PROGRESS.md)
 
 This is a local application with synthetic data. It has had no independent security review and makes no claim of compliance certification or production readiness.

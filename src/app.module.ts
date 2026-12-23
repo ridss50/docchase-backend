@@ -9,7 +9,9 @@ import { DatabaseModule } from './database/database.module';
 import { DevController } from './jobs/dev.controller';
 import { JobsModule } from './jobs/jobs.module';
 import { SchedulerService } from './jobs/scheduler.service';
-import { SchedulerController } from './mail/email.controllers';
+import { AutomationController } from './jobs/automation.controller';
+import { AutomationService } from './jobs/automation.service';
+import { AutomationQueries, OrgAutomationController } from './modules/automation/automation.controller';
 import { MailModule } from './mail/mail.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { ClientsModule } from './modules/clients/clients.module';
@@ -34,9 +36,9 @@ import { StorageModule } from './storage/storage.module';
     AppConfigModule, DatabaseModule, JobsModule, StorageModule, MailModule, CoreModule, ThrottlerModule.forRoot([{ name: 'default', ttl: 60_000, limit: 300 }]),
     OrganizationsModule, AuthModule, UsersModule, SettingsModule, ClientsModule, TemplatesModule, RemindersModule, DocumentsModule, RequestsModule, ReviewsModule, RecurringModule, PortalModule, EmailTemplatesModule, DashboardModule, ReportsModule,
   ],
-  controllers: [DevController, SchedulerController],
-  providers: [SchedulerService, { provide: APP_GUARD, useClass: SessionGuard }, { provide: APP_FILTER, useClass: AllExceptionsFilter }],
-  exports: [SchedulerService],
+  controllers: [DevController, AutomationController, OrgAutomationController],
+  providers: [SchedulerService, AutomationService, AutomationQueries, { provide: APP_GUARD, useClass: SessionGuard }, { provide: APP_FILTER, useClass: AllExceptionsFilter }],
+  exports: [SchedulerService, AutomationService],
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void { consumer.apply(RequestLogMiddleware).forRoutes('{*path}'); }

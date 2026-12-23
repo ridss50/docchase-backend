@@ -10,6 +10,7 @@ const ORG_FIELDS: Record<string, string> = { name: 'name', businessType: 'busine
 const SETTING_FIELDS: Record<string, string> = {
   timezone: 'timezone', dateFormat: 'date_format', currency: 'currency', financialYearStartMonth: 'financial_year_start_month', emailSignature: 'email_signature', portalWelcomeMessage: 'portal_welcome_message', portalTokenTtlDays: 'portal_token_ttl_days',
   defaultMaxFileSizeMb: 'default_max_file_size_mb', reminderHour: 'reminder_hour', excludeWeekends: 'exclude_weekends', maxReminders: 'max_reminders', ocrEnabled: 'ocr_enabled', retentionMonths: 'retention_months',
+  automationEnabled: 'automation_enabled', quietHoursStart: 'quiet_hours_start', quietHoursEnd: 'quiet_hours_end', overdueRepeatDays: 'overdue_repeat_days',
 };
 const SETTING_COLUMNS = Object.values(SETTING_FIELDS).join(', ');
 

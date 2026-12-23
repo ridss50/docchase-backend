@@ -23,6 +23,7 @@ export class SchedulerService {
     await this.db.exec(`DELETE FROM portal_sessions WHERE expires_at < now() - interval '30 days'`);
     await this.db.exec(`DELETE FROM password_reset_tokens WHERE expires_at < now() - interval '7 days'`);
     await this.db.exec(`DELETE FROM email_verification_tokens WHERE expires_at < now() - interval '7 days'`);
+    await this.db.exec(`DELETE FROM automation_runs WHERE started_at < now() - interval '90 days'`);
     await this.db.exec(`DELETE FROM email_webhook_events WHERE processed_at < now() - interval '90 days' OR (processed_at IS NULL AND received_at < now() - interval '30 days')`);
     return { deadlines, temporaryFiles };
   }

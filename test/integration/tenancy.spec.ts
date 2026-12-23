@@ -57,7 +57,7 @@ describe('database guarantees', () => {
     for (let i = 0; i < 20; i++) await tx.run(async () => { throw new Error('x'); }).catch(() => undefined);
     expect(h.db.pool.idleCount).toBe(h.db.pool.totalCount);
   });
-  it('applied every migration', async () => expect((await h.db.get<{ n: number }>('SELECT count(*) AS n FROM pgmigrations')).n).toBe(6));
+  it('applied every migration', async () => expect((await h.db.get<{ n: number }>('SELECT count(*) AS n FROM pgmigrations')).n).toBe(7));
   it('blocks duplicates and invalid states', async () => {
     const a = await h.owner(); const client = await h.client(a.b);
     await expect(h.db.exec(`UPDATE clients SET status = 'archived' WHERE id = $1`, [client.id])).rejects.toMatchObject({ code: '23514' });
